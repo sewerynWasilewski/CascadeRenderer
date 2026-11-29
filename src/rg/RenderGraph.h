@@ -79,7 +79,7 @@ public:
   // 3. Per group: simulate lifetimes with internal free list, assign offsets, compute totalBytes
   void plan();
   void allocate(); 
-  void execute(void* cmdBuf = nullptr);
+  void execute(void* cmdBuf);
   void dumpJSON(const char* path) const; 
   void reset(); 
   void destroy(); 

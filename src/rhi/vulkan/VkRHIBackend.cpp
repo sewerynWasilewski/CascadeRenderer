@@ -1,5 +1,6 @@
 #include "VkRHIBackend.h"
 #include <cstdint>
+#include <cassert>
 #include <iostream>
 #include <fstream>
 #include <stdexcept>
@@ -875,9 +876,7 @@ void VkRHIBackend::bindMemory(void* gpuHandle, RHIResourceKind kind, RHIMemoryBl
 
 void VkRHIBackend::emitBarrier(const RHIBarrierInfo& info, void* cmdBuf) {
   VkCommandBuffer commandBuffer = static_cast<VkCommandBuffer>(cmdBuf);
-  if (commandBuffer == VK_NULL_HANDLE) {
-    commandBuffer = m_CommandBuffer;
-  }
+  assert(commandBuffer != VK_NULL_HANDLE && "emitBarrier: caller must pass the command buffer it is recording into");
 
   auto getStageFlags = [](RHIUsage usage) -> VkPipelineStageFlags2 {
     VkPipelineStageFlags2 flags = 0;
@@ -960,9 +959,7 @@ void VkRHIBackend::emitBarrier(const RHIBarrierInfo& info, void* cmdBuf) {
 
 void VkRHIBackend::beginPass(void* cmdBuf, RHIPassType type, void* const* colorAttachments, u32 colorAttachmentCount, void* depthAttachment) {
   VkCommandBuffer commandBuffer = static_cast<VkCommandBuffer>(cmdBuf);
-  if (commandBuffer == VK_NULL_HANDLE) {
-    commandBuffer = m_CommandBuffer;
-  }
+  assert(commandBuffer != VK_NULL_HANDLE && "beginPass: caller must pass the command buffer it is recording into");
 
   if (type != RHI_PASS_RASTER) return;
 
@@ -1046,9 +1043,7 @@ void VkRHIBackend::beginPass(void* cmdBuf, RHIPassType type, void* const* colorA
 
 void VkRHIBackend::endPass(void* cmdBuf) {
   VkCommandBuffer commandBuffer = static_cast<VkCommandBuffer>(cmdBuf);
-  if (commandBuffer == VK_NULL_HANDLE) {
-    commandBuffer = m_CommandBuffer;
-  }
+  assert(commandBuffer != VK_NULL_HANDLE && "endPass: caller must pass the command buffer it is recording into");
 
   if (m_InRendering) {
     vkCmdEndRendering(commandBuffer);
@@ -1436,10 +1431,8 @@ void VkRHIBackend::bindDescriptorSet(void* cmdBuf, void* pipelineHandle, u32 set
     throw std::runtime_error("bindDescriptorSet: pipeline layouts currently expose only set 0.");
   }
 
-  VkCommandBuffer commandBuffer = static_cast<VkCommandBuffer>(cmdBuf); 
-  if (commandBuffer == VK_NULL_HANDLE) {
-    commandBuffer = m_CommandBuffer;
-  }
+  VkCommandBuffer commandBuffer = static_cast<VkCommandBuffer>(cmdBuf);
+  assert(commandBuffer != VK_NULL_HANDLE && "bindDescriptorSet: caller must pass the command buffer it is recording into");
 
   auto* p = static_cast<VkRHIPipeline*>(pipelineHandle);
   VkDescriptorSet set = static_cast<VkDescriptorSet>(setHandle);
