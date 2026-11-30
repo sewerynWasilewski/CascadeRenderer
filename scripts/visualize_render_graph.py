@@ -50,11 +50,16 @@ def visualize(json_path: str, output_path: str = "graph.html") -> None:
         net.add_edge(f"p{e['from_pass']}", f"p{e['to_pass']}",
                      label=res_name, color="#aaaaaa", font={"size": 11, "color": "#cccccc"})
 
-    # Barrier edges (dashed red)
+    RG_INVALID_ID = 0xFFFFFFFF
+    if any(b["src_pass"] == RG_INVALID_ID for b in data["barriers"]):
+        net.add_node("external", label="(external)", color={"background": "#2a2a2a", "border": "#888888"},
+                     shape="box", font={"size": 12, "color": "#888888"})
+
     for b in data["barriers"]:
         res_name = resources[b["resource_id"]]["name"] if b["resource_id"] in resources else str(b["resource_id"])
         kind     = "alias" if b["kind"] == 1 else "barrier"
-        net.add_edge(f"p{b['src_pass']}", f"p{b['dst_pass']}",
+        src      = "external" if b["src_pass"] == RG_INVALID_ID else f"p{b['src_pass']}"
+        net.add_edge(src, f"p{b['dst_pass']}",
                      label=f"{kind}: {res_name}",
                      color="#e74c3c", dashes=True, font={"size": 10, "color": "#e74c3c"})
 

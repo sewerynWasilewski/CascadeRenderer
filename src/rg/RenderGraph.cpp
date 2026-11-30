@@ -596,13 +596,22 @@ void RenderGraph::dumpJSON(const char* path) const {
   fprintf(f, "  \"resources\": [\n");
   for (u32 i = 0; i < static_cast<u32>(mResources.size()); i++) {
     const RGResourceData& r = mResources[i];
-    fprintf(f, "    {\"id\":%u,\"name\":\"%s\",\"kind\":%u,\"memory_type\":%u,\"first_pass\":", i, r.name, (u32)r.kind, (u32)r.memory_type);
+    fprintf(f, "    {\"id\":%u,\"name\":\"%s\",\"kind\":%u,\"type\":%u,\"memory_type\":%u,\"first_pass\":", i, r.name, (u32)r.kind, (u32)r.type, (u32)r.memory_type);
     id_or_null(r.first_pass);
     fprintf(f, ",\"last_pass\":");
     id_or_null(r.last_pass);
-    fprintf(f, ",\"offset\":%llu,\"size\":%llu}%s\n",
+
+    // physical_range.size is only ever set for pooled (transient) resources - 0 for
+    // external/persistent ones, since they're never placed in the pool. byte_size instead
+    // reports what the backend actually allocated for ANY resource with a live GPU handle,
+    // so external/persistent resources can still be drawn to scale (just not pool-packed).
+    u64 byteSize = r.physical_range.size;
+    if (byteSize == 0 && mGPUHandles[i] != nullptr) {
+      byteSize = mBackend->getMemoryRequirements(mGPUHandles[i], r.kind).size;
+    }
+    fprintf(f, ",\"offset\":%llu,\"size\":%llu,\"byte_size\":%llu}%s\n",
       (unsigned long long)r.physical_range.offset, (unsigned long long)r.physical_range.size,
-      i + 1 < mResources.size() ? "," : "");
+      (unsigned long long)byteSize, i + 1 < mResources.size() ? "," : "");
   }
   fprintf(f, "  ],\n");
 
