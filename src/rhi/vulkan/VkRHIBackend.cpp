@@ -1108,7 +1108,12 @@ void* VkRHIBackend::createPipeline(const RHIPipelineDesc& desc) {
   VkPipelineRasterizationStateCreateInfo rasterizer{};
   rasterizer.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
   rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
-  rasterizer.cullMode = VK_CULL_MODE_BACK_BIT;
+  switch (desc.cullMode) {
+    case RHI_CULL_NONE:  rasterizer.cullMode = VK_CULL_MODE_NONE;      break;
+    case RHI_CULL_FRONT: rasterizer.cullMode = VK_CULL_MODE_FRONT_BIT; break;
+    case RHI_CULL_BACK:
+    default:              rasterizer.cullMode = VK_CULL_MODE_BACK_BIT; break;
+  }
   rasterizer.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
   rasterizer.lineWidth = 1.0f;
 
@@ -1245,6 +1250,12 @@ void VkRHIBackend::drawIndexed(void* cmdBuf, u32 indexCount, u32 instanceCount,
                                 u32 firstIndex, i32 vertexOffset, u32 firstInstance) {
   VkCommandBuffer commandBuffer = static_cast<VkCommandBuffer>(cmdBuf);
   vkCmdDrawIndexed(commandBuffer, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+}
+
+void VkRHIBackend::draw(void* cmdBuf, u32 vertexCount, u32 instanceCount,
+                         u32 firstVertex, u32 firstInstance) {
+  VkCommandBuffer commandBuffer = static_cast<VkCommandBuffer>(cmdBuf);
+  vkCmdDraw(commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
 }
 
 void* VkRHIBackend::createSampler(const RHISamplerDesc& desc) {

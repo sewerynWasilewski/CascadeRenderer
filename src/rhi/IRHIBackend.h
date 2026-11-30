@@ -49,6 +49,8 @@ struct IRHIBackend {
                                u32 offset, u32 size, const void* data) = 0;
   virtual void  drawIndexed(void* cmdBuf, u32 indexCount, u32 instanceCount,
                              u32 firstIndex, i32 vertexOffset, u32 firstInstance) = 0;
+  virtual void  draw(void* cmdBuf, u32 vertexCount, u32 instanceCount,
+                      u32 firstVertex, u32 firstInstance) = 0;
 
   virtual void  createSwapChain(void* nativeSurface, u32 framebufferWidth, u32 framebufferHeight) = 0;
   virtual void  beginFrame() = 0;

@@ -22,6 +22,7 @@ struct MockBackend : IRHIBackend {
   void           bindIndexBuffer(void*, void*, u64)                 override {}
   void           pushConstants(void*, void*, u32, u32, u32, const void*) override {}
   void           drawIndexed(void*, u32, u32, u32, i32, u32)        override {}
+  void           draw(void*, u32, u32, u32, u32)                    override {}
   void*          createSampler(const RHISamplerDesc&)              override { return reinterpret_cast<void*>(0xDEAD); }
   void           destroySampler(void*)                             override {}
   void           createSwapChain(void*, u32, u32)                   override {}

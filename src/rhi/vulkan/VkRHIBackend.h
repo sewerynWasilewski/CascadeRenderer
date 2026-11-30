@@ -56,6 +56,8 @@ public:
                        u32 offset, u32 size, const void* data) override;
   void  drawIndexed(void* cmdBuf, u32 indexCount, u32 instanceCount,
                      u32 firstIndex, i32 vertexOffset, u32 firstInstance) override;
+  void  draw(void* cmdBuf, u32 vertexCount, u32 instanceCount,
+             u32 firstVertex, u32 firstInstance) override;
   void beginFrame() override;
   void endFrame() override;
   void createSwapChain(void* nativeSurface, u32 framebufferWidth, u32 framebufferHeight) override;

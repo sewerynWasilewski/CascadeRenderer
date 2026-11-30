@@ -121,24 +121,78 @@ int main(int argc, char** argv) {
       { 1, offsetof(Vertex, normal),   RHI_VERTEX_FLOAT3 },
       { 2, offsetof(Vertex, uv),       RHI_VERTEX_FLOAT2 },
     };
-    
 
-    RHIPipelineDesc cubePipelineDesc{};
-    cubePipelineDesc.vertexShaderPath     = SHADER_DIR "/basic.vert.spv";
-    cubePipelineDesc.fragmentShaderPath   = SHADER_DIR "/basic.frag.spv";
-    cubePipelineDesc.colorFormats[0]      = RHI_FORMAT_BGRA8_SRGB; // matches chooseSwapSurfaceFormat()'s preferred format
-    cubePipelineDesc.colorAttachmentCount = 1;
-    cubePipelineDesc.depthFormat        = RHI_FORMAT_UNDEFINED;   // no depth attachment - cube is convex, backface cull is enough
-    cubePipelineDesc.pushConstantSize   = sizeof(glm::mat4);
-    cubePipelineDesc.vertexAttributes     = cubeAttributes;
-    cubePipelineDesc.vertexAttributeCount = 3;
-    cubePipelineDesc.vertexStride       = sizeof(Vertex);
+    // GBuffer pass: writes albedo + normal (MRT) + depth
+    RHIPipelineDesc gbufferPipelineDesc{};
+    gbufferPipelineDesc.vertexShaderPath      = SHADER_DIR "/gbuffer.vert.spv";
+    gbufferPipelineDesc.fragmentShaderPath    = SHADER_DIR "/gbuffer.frag.spv";
+    gbufferPipelineDesc.colorFormats[0]       = RHI_FORMAT_RGBA8_UNORM;  // albedo
+    gbufferPipelineDesc.colorFormats[1]       = RHI_FORMAT_RGBA16_FLOAT; // normal - needs negative components, UNORM would clamp them
+    gbufferPipelineDesc.colorAttachmentCount  = 2;
+    gbufferPipelineDesc.depthFormat           = RHI_FORMAT_D32_FLOAT;
+    gbufferPipelineDesc.pushConstantSize      = sizeof(glm::mat4) * 2; // mvp + model
+    gbufferPipelineDesc.vertexAttributes      = cubeAttributes;
+    gbufferPipelineDesc.vertexAttributeCount  = 3;
+    gbufferPipelineDesc.vertexStride          = sizeof(Vertex);
+    void* gbufferPipeline = backend->createPipeline(gbufferPipelineDesc);
 
-    void* cubePipeline = backend->createPipeline(cubePipelineDesc);
+    // Lighting pass: fullscreen triangle, samples the GBuffer, writes HDR color
+    RHIDescriptorBinding lightingBindings[3] = {
+      { 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, 1, RHI_SHADER_STAGE_FRAGMENT }, // albedo
+      { 1, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, 1, RHI_SHADER_STAGE_FRAGMENT }, // normal
+      { 2, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, 1, RHI_SHADER_STAGE_FRAGMENT }, // depth
+    };
+    void* lightingSetLayout = backend->createDescriptorSetLayout(lightingBindings, 3);
+
+    RHIPipelineDesc lightingPipelineDesc{};
+    lightingPipelineDesc.vertexShaderPath     = SHADER_DIR "/fullscreen.vert.spv";
+    lightingPipelineDesc.fragmentShaderPath   = SHADER_DIR "/lighting.frag.spv";
+    lightingPipelineDesc.colorFormats[0]      = RHI_FORMAT_RGBA16_FLOAT;
+    lightingPipelineDesc.colorAttachmentCount = 1;
+    lightingPipelineDesc.pushConstantSize     = sizeof(glm::mat4) + sizeof(glm::vec4) * 4;
+    lightingPipelineDesc.pushConstantStages   = RHI_SHADER_STAGE_FRAGMENT;
+    lightingPipelineDesc.descriptorSetLayout  = lightingSetLayout;
+    lightingPipelineDesc.cullMode             = RHI_CULL_NONE;
+    void* lightingPipeline = backend->createPipeline(lightingPipelineDesc);
+
+    void* lightingSet = backend->allocateDescriptorSet(lightingSetLayout);
+
+    // Point sampling for the GBuffer reads - bilinear would blend unrelated normals/depths at edges.
+    void* gbufferSampler = backend->createSampler(RHISamplerDesc{
+      RHI_FILTER_NEAREST, RHI_FILTER_NEAREST, RHI_FILTER_NEAREST, RHI_ADDRESS_CLAMP_TO_EDGE, 1.0f
+    });
+
+    // Present pass: fullscreen triangle, tonemaps HDR color onto the backbuffer
+    RHIDescriptorBinding presentBindings[1] = {
+      { 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, 1, RHI_SHADER_STAGE_FRAGMENT },
+    };
+    void* presentSetLayout = backend->createDescriptorSetLayout(presentBindings, 1);
+
+    RHIPipelineDesc presentPipelineDesc{};
+    presentPipelineDesc.vertexShaderPath     = SHADER_DIR "/fullscreen.vert.spv";
+    presentPipelineDesc.fragmentShaderPath   = SHADER_DIR "/present.frag.spv";
+    presentPipelineDesc.colorFormats[0]      = RHI_FORMAT_BGRA8_SRGB; // matches chooseSwapSurfaceFormat()'s preferred format
+    presentPipelineDesc.colorAttachmentCount = 1;
+    presentPipelineDesc.pushConstantSize     = sizeof(float);
+    presentPipelineDesc.pushConstantStages   = RHI_SHADER_STAGE_FRAGMENT;
+    presentPipelineDesc.descriptorSetLayout  = presentSetLayout;
+    presentPipelineDesc.cullMode             = RHI_CULL_NONE;
+    void* presentPipeline = backend->createPipeline(presentPipelineDesc);
+
+    void* presentSet = backend->allocateDescriptorSet(presentSetLayout);
+
+    void* hdrSampler = backend->createSampler(RHISamplerDesc{
+      RHI_FILTER_LINEAR, RHI_FILTER_LINEAR, RHI_FILTER_LINEAR, RHI_ADDRESS_CLAMP_TO_EDGE, 1.0f
+    });
 
     PerspectiveCamera camera(60.0f, static_cast<float>(fbWidth) / static_cast<float>(fbHeight), 0.1f, 100.0f);
     camera.setPosition({0.0f, 0.0f, 3.0f});
     camera.setRotation(-90.0f, 0.0f);
+
+    // Single hardcoded directional light.
+    const glm::vec4 kLightDirToLight     = glm::vec4(glm::normalize(glm::vec3(0.4f, 1.0f, 0.3f)), 0.0f);
+    const glm::vec4 kLightColorIntensity = glm::vec4(1.0f, 0.95f, 0.85f, 3.0f);
+    const glm::vec4 kAmbient             = glm::vec4(0.03f, 0.03f, 0.05f, 1.0f);
 
     initDebugUI(renderer, window);
 
@@ -156,19 +210,91 @@ int main(int argc, char** argv) {
         glm::mat4 mvp = camera.viewProjection() * model;
 
         // initialUsage=COLOR_ATTACHMENT: beginFrame() already transitioned this image there,
-        // so RenderGraph's own entry barrier for "Draw"'s write below becomes a no-op.
+        // so RenderGraph's own entry barrier for "Present"'s write below becomes a no-op.
         RGResourceHandle backbuffer = rg.importImage("backbuffer", RHI_MEMORY_GPU_ONLY,
           RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1, RHI_FORMAT_BGRA8_SRGB},
           backend->getCurrentSwapchainImage(), RHI_USAGE_COLOR_ATTACHMENT);
 
-        rg.addPass("Draw", RG_PASS_RASTER,
-          [&](RenderGraph::PassBuilder& b) { backbuffer = b.write(backbuffer, RHI_USAGE_COLOR_ATTACHMENT); },
+        RGResourceHandle gAlbedo = rg.createImage("gAlbedo", RHI_MEMORY_GPU_ONLY,
+          RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1,
+                         RHI_FORMAT_RGBA8_UNORM, RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+        RGResourceHandle gNormal = rg.createImage("gNormal", RHI_MEMORY_GPU_ONLY,
+          RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1,
+                         RHI_FORMAT_RGBA16_FLOAT, RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+        RGResourceHandle gDepth = rg.createImage("gDepth", RHI_MEMORY_GPU_ONLY,
+          RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1,
+                         RHI_FORMAT_D32_FLOAT, RHI_USAGE_DEPTH_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+        RGResourceHandle hdrColor = rg.createImage("hdrColor", RHI_MEMORY_GPU_ONLY,
+          RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1,
+                         RHI_FORMAT_RGBA16_FLOAT, RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+
+        rg.addPass("GBuffer", RG_PASS_RASTER,
+          [&](RenderGraph::PassBuilder& b) {
+            gAlbedo = b.write(gAlbedo, RHI_USAGE_COLOR_ATTACHMENT);
+            gNormal = b.write(gNormal, RHI_USAGE_COLOR_ATTACHMENT);
+            gDepth  = b.write(gDepth,  RHI_USAGE_DEPTH_ATTACHMENT);
+          },
           [&](RGResources&, void* cmd) {
-            backend->bindPipeline(cmd, cubePipeline);
+            backend->bindPipeline(cmd, gbufferPipeline);
             backend->bindVertexBuffer(cmd, vertexBuffer, 0);
             backend->bindIndexBuffer(cmd, indexBuffer, 0);
-            backend->pushConstants(cmd, cubePipeline, RHI_SHADER_STAGE_VERTEX, 0, sizeof(mvp), &mvp);
+            struct { glm::mat4 mvp; glm::mat4 model; } pc{ mvp, model };
+            backend->pushConstants(cmd, gbufferPipeline, RHI_SHADER_STAGE_VERTEX, 0, sizeof(pc), &pc);
             backend->drawIndexed(cmd, static_cast<u32>(indices.size()), 1, 0, 0, 0);
+          }
+        );
+
+        rg.addPass("Lighting", RG_PASS_RASTER,
+          [&](RenderGraph::PassBuilder& b) {
+            gAlbedo   = b.read(gAlbedo,  RHI_USAGE_SAMPLED_TEXTURE);
+            gNormal   = b.read(gNormal,  RHI_USAGE_SAMPLED_TEXTURE);
+            gDepth    = b.read(gDepth,   RHI_USAGE_SAMPLED_TEXTURE);
+            hdrColor  = b.write(hdrColor, RHI_USAGE_COLOR_ATTACHMENT);
+          },
+          [&](RGResources& res, void* cmd) {
+            RHIDescriptorWrite writes[3] = {
+              { 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gAlbedo), gbufferSampler, nullptr, 0, 0 },
+              { 1, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gNormal), gbufferSampler, nullptr, 0, 0 },
+              { 2, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gDepth),  gbufferSampler, nullptr, 0, 0 },
+            };
+            backend->updateDescriptorSet(lightingSet, writes, 3);
+
+            backend->bindPipeline(cmd, lightingPipeline);
+            backend->bindDescriptorSet(cmd, lightingPipeline, 0, lightingSet);
+
+            struct {
+              glm::mat4 invViewProj;
+              glm::vec4 lightDirToLight;
+              glm::vec4 lightColorIntensity;
+              glm::vec4 cameraPosition;
+              glm::vec4 ambient;
+            } pc{
+              glm::inverse(camera.viewProjection()),
+              kLightDirToLight,
+              kLightColorIntensity,
+              glm::vec4(camera.position(), 1.0f),
+              kAmbient,
+            };
+            backend->pushConstants(cmd, lightingPipeline, RHI_SHADER_STAGE_FRAGMENT, 0, sizeof(pc), &pc);
+            backend->draw(cmd, 3, 1, 0, 0);
+          }
+        );
+
+        rg.addPass("Present", RG_PASS_RASTER,
+          [&](RenderGraph::PassBuilder& b) {
+            hdrColor  = b.read(hdrColor, RHI_USAGE_SAMPLED_TEXTURE);
+            backbuffer = b.write(backbuffer, RHI_USAGE_COLOR_ATTACHMENT);
+          },
+          [&](RGResources& res, void* cmd) {
+            RHIDescriptorWrite write{ 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(hdrColor), hdrSampler, nullptr, 0, 0 };
+            backend->updateDescriptorSet(presentSet, &write, 1);
+
+            backend->bindPipeline(cmd, presentPipeline);
+            backend->bindDescriptorSet(cmd, presentPipeline, 0, presentSet);
+
+            const float exposure = 1.0f;
+            backend->pushConstants(cmd, presentPipeline, RHI_SHADER_STAGE_FRAGMENT, 0, sizeof(exposure), &exposure);
+            backend->draw(cmd, 3, 1, 0, 0);
           }
         );
 
@@ -176,6 +302,7 @@ int main(int argc, char** argv) {
         rg.plan();
         rg.allocate();
         rg.execute(cmdBuf);
+        if (frameCount == 0) rg.dumpJSON("graph.json");
         rg.reset();
       }
 
@@ -191,7 +318,18 @@ int main(int argc, char** argv) {
 
     rg.dumpJSON("graph.json");
 
-    backend->destroyPipeline(cubePipeline);
+    backend->destroySampler(hdrSampler);
+    backend->freeDescriptorSet(presentSet);
+    backend->destroyPipeline(presentPipeline);
+    backend->destroyDescriptorSetLayout(presentSetLayout);
+
+    backend->destroySampler(gbufferSampler);
+    backend->freeDescriptorSet(lightingSet);
+    backend->destroyPipeline(lightingPipeline);
+    backend->destroyDescriptorSetLayout(lightingSetLayout);
+
+    backend->destroyPipeline(gbufferPipeline);
+
     backend->destroyBuffer(vertexBuffer);
     backend->destroyBuffer(indexBuffer);
 

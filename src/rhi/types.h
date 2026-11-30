@@ -148,6 +148,12 @@ struct RHIVertexAttribute {
 
 constexpr u32 RHI_MAX_COLOR_ATTACHMENTS = 8;
 
+enum RHICullMode : u32 {
+  RHI_CULL_BACK  = 0,
+  RHI_CULL_NONE  = 1,
+  RHI_CULL_FRONT = 2,
+};
+
 // Describes a single raster pipeline.
 struct RHIPipelineDesc {
   const char*                vertexShaderPath;
@@ -161,6 +167,7 @@ struct RHIPipelineDesc {
   u32                        vertexStride         = 0;                // bytes per vertex
   void* descriptorSetLayout = nullptr;
   RHIShaderStage             pushConstantStages = RHI_SHADER_STAGE_VERTEX;
+  RHICullMode                cullMode = RHI_CULL_BACK;
 };
 
 enum RHIFilterMode : u32 {
