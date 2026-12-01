@@ -84,6 +84,7 @@ inline u32 RenderGraph::registerResource(const char* name, RHIMemoryType memoryT
 
   mGPUHandles.push_back(nullptr);
   mLastUsages.push_back(RHI_USAGE_NONE);
+  mNeedsBind.push_back(false);
 
   return id; 
 }
@@ -249,19 +250,22 @@ void RenderGraph::compile() {
   // Release any handle from a previous compile() call before acquiring a new one —
   // compile() may be called multiple times without reset() in between (e.g. late pass added).
   assert(mBackend);
+  mResourcePool.promote(mBackend->getCurrentFrameIndex());
   for (u32 i = 0; i < static_cast<u32>(mResources.size()); i++) {
     if (mResources[i].type       != RG_RESOURCE_TRANSIENT) continue;
     if (mResources[i].first_pass == RG_INVALID_ID)         continue;
     const u32 memType = static_cast<u32>(mResources[i].memory_type);
     if (mGPUHandles[i])
-      mResourcePool.release(mResources[i].kind, mResources[i].desc_hash, memType, mGPUHandles[i], mLastUsages[i]);
+      mResourcePool.releaseImmediate(mResources[i].kind, mResources[i].desc_hash, memType, mGPUHandles[i], mLastUsages[i]);
     const AcquiredHandle acquired = mResourcePool.tryAcquire(mResources[i].kind, mResources[i].desc_hash, memType);
     if (acquired.handle) {
       mGPUHandles[i] = acquired.handle;
       mLastUsages[i] = acquired.last_usage;
+      mNeedsBind[i] = false;
     } else {
       createRHIHandle(i);
       mLastUsages[i] = RHI_USAGE_NONE;
+      mNeedsBind[i] = true;
     }
   }
   
@@ -350,9 +354,7 @@ void RenderGraph::plan() {
   for (u32 memType = 0; memType <= MAX_RHI_MEMORY_TYPE_INDEX; memType++) {
     std::vector<u32> sorted;
     for (u32 i = 0; i < static_cast<u32>(mResources.size()); i++) {
-      if (mResources[i].type        != RG_RESOURCE_TRANSIENT)              continue;
-      if (mResources[i].memory_type != static_cast<RHIMemoryType>(memType)) continue;
-      if (mResources[i].first_pass  == RG_INVALID_ID)                      continue;
+      if (!isTransientInMemType(i, memType)) continue;
       sorted.push_back(i);
     }
 
@@ -451,38 +453,49 @@ void RenderGraph::allocate() {
   }
 
   for (u32 memType = 0; memType <= MAX_RHI_MEMORY_TYPE_INDEX; memType++) {
-    if (!mShouldReallocate[memType]) continue; 
+    const u32 numResources = static_cast<u32>(mResources.size());
 
+    if (!mShouldReallocate[memType]) {
+      // Pool itself doesn't need resizing, but tryAcquire() in compile() may still have
+      // missed the pool (frame-in-flight generation delay) for an individual resource
+      // whose shape didn't change - that one has a fresh, unbound handle from this frame.
+      for (u32 i = 0; i < numResources; i++) {
+        if (!isTransientInMemType(i, memType)) continue;
+        if (!mNeedsBind[i]) continue;
+
+        mBackend->bindMemory(mGPUHandles[i], mResources[i].kind, mMemoryPools[memType], mResources[i].physical_range.offset);
+        mNeedsBind[i] = false;
+      }
+      continue;
+    }
+
+    // Rare (pool resize only) - safe to pay a full wait here, since destroying handles
+    // below must not race any frame-in-flight slot that hasn't rotated back yet.
+    mBackend->waitIdle();
     mResourcePool.flushMemoryType(memType);
 
     if(mPlannedPoolSizes[memType] > mMemoryPools[memType].size){
-      if (mMemoryPools[memType].size > 0) 
+      if (mMemoryPools[memType].size > 0)
         mBackend->freePool(mMemoryPools[memType]);
       mMemoryPools[memType] = mBackend->allocatePool(mPlannedPoolSizes[memType] * kMemorySlackMul, static_cast<RHIMemoryType>(memType));
     }
 
-    const u32 numResources = static_cast<u32>(mResources.size()); 
-    for(u32 i = 0; i < numResources; i++){ 
-      if (mResources[i].type != RG_RESOURCE_TRANSIENT) continue;
-      if (mResources[i].first_pass == RG_INVALID_ID) continue;
-      if (mResources[i].memory_type != static_cast<RHIMemoryType>(memType)) continue;
+    for(u32 i = 0; i < numResources; i++){
+      if (!isTransientInMemType(i, memType)) continue;
 
       destroyRHIHandle(i);
       createRHIHandle(i);
       mBackend->bindMemory(mGPUHandles[i], mResources[i].kind, mMemoryPools[memType], mResources[i].physical_range.offset);
+      mNeedsBind[i] = false;
     }
 
     // Generate Aliasing Barriers
 
     for (u32 a = 0; a < numResources; a++) {
-      if (mResources[a].type != RG_RESOURCE_TRANSIENT) continue;
-      if (mResources[a].first_pass == RG_INVALID_ID) continue;
-      if (mResources[a].memory_type != static_cast<RHIMemoryType>(memType)) continue;
+      if (!isTransientInMemType(a, memType)) continue;
 
       for (u32 b = a + 1; b < numResources; b++) {
-        if (mResources[b].type != RG_RESOURCE_TRANSIENT) continue;
-        if (mResources[b].first_pass == RG_INVALID_ID) continue;
-        if (mResources[b].memory_type != static_cast<RHIMemoryType>(memType)) continue;
+        if (!isTransientInMemType(b, memType)) continue;
 
         const auto& ra = mResources[a].physical_range;
         const auto& rb = mResources[b].physical_range;
@@ -639,10 +652,11 @@ void RenderGraph::dumpJSON(const char* path) const {
 
 void RenderGraph::reset() {
   if (mBackend) {
+    const u32 frameSlot = mBackend->getCurrentFrameIndex();
     for (u32 i = 0; i < static_cast<u32>(mResources.size()); i++) {
       if (mResources[i].type != RG_RESOURCE_TRANSIENT) continue;
       if (!mGPUHandles[i]) continue;
-      mResourcePool.release(mResources[i].kind, mResources[i].desc_hash, mResources[i].memory_type, mGPUHandles[i], mLastUsages[i]); 
+      mResourcePool.release(mResources[i].kind, mResources[i].desc_hash, mResources[i].memory_type, mGPUHandles[i], mLastUsages[i], frameSlot);
     }
   }
   mPasses.clear();
@@ -654,18 +668,20 @@ void RenderGraph::reset() {
   mExecutors.clear();
   mGPUHandles.clear();
   mLastUsages.clear();
+  mNeedsBind.clear();
   mCompiled = false;
   mEpoch++;
 }
 
 void RenderGraph::destroy() {
   reset();
-  mResourcePool.flush();
   if (mBackend) {
+    mBackend->waitIdle();
+    mResourcePool.flush();
     for (auto& pool : mMemoryPools)
       if (pool.size > 0) mBackend->freePool(pool);
   }
-  
+
   for(auto& [key, persistentEntry] : mPersistentResources)
     destroyRHIHandle(persistentEntry.kind, persistentEntry.handle);
 
@@ -674,6 +690,12 @@ void RenderGraph::destroy() {
   mPlanHashes       = {};
   mShouldReallocate = {};
   mBackend = nullptr;
+}
+
+inline bool RenderGraph::isTransientInMemType(u32 resIndex, u32 memType) const {
+  return mResources[resIndex].type        == RG_RESOURCE_TRANSIENT
+      && mResources[resIndex].first_pass  != RG_INVALID_ID
+      && mResources[resIndex].memory_type == static_cast<RHIMemoryType>(memType);
 }
 
 inline void RenderGraph::destroyRHIHandle(u32 resIndex){

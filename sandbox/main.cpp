@@ -3,6 +3,7 @@
 
 #include <GLFW/glfw3.h>
 #include <array>
+#include <vector>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -65,6 +66,17 @@ void* uploadBuffer(IRHIBackend* backend, const void* data, u64 size, u32 usage) 
   backend->unmap(block);
 
   return buffer;
+}
+
+// One descriptor set per frame-in-flight slot - see lightingSets/presentSets below.
+std::vector<void*> allocatePerFrameSets(IRHIBackend* backend, void* layout, u32 count) {
+  std::vector<void*> sets(count);
+  for (void*& set : sets) set = backend->allocateDescriptorSet(layout);
+  return sets;
+}
+
+void freePerFrameSets(IRHIBackend* backend, const std::vector<void*>& sets) {
+  for (void* set : sets) backend->freeDescriptorSet(set);
 }
 
 } // namespace
@@ -155,7 +167,10 @@ int main(int argc, char** argv) {
     lightingPipelineDesc.cullMode             = RHI_CULL_NONE;
     void* lightingPipeline = backend->createPipeline(lightingPipelineDesc);
 
-    void* lightingSet = backend->allocateDescriptorSet(lightingSetLayout);
+    // One descriptor set per frame-in-flight slot - updating a single shared set would
+    // race the other slot's still-pending GPU work (no vkQueueWaitIdle() anymore).
+    const u32 framesInFlight = backend->getMaxFramesInFlight();
+    std::vector<void*> lightingSets = allocatePerFrameSets(backend, lightingSetLayout, framesInFlight);
 
     // Point sampling for the GBuffer reads - bilinear would blend unrelated normals/depths at edges.
     void* gbufferSampler = backend->createSampler(RHISamplerDesc{
@@ -179,7 +194,7 @@ int main(int argc, char** argv) {
     presentPipelineDesc.cullMode             = RHI_CULL_NONE;
     void* presentPipeline = backend->createPipeline(presentPipelineDesc);
 
-    void* presentSet = backend->allocateDescriptorSet(presentSetLayout);
+    std::vector<void*> presentSets = allocatePerFrameSets(backend, presentSetLayout, framesInFlight);
 
     void* hdrSampler = backend->createSampler(RHISamplerDesc{
       RHI_FILTER_LINEAR, RHI_FILTER_LINEAR, RHI_FILTER_LINEAR, RHI_ADDRESS_CLAMP_TO_EDGE, 1.0f
@@ -252,6 +267,7 @@ int main(int argc, char** argv) {
             hdrColor  = b.write(hdrColor, RHI_USAGE_COLOR_ATTACHMENT);
           },
           [&](RGResources& res, void* cmd) {
+            void* lightingSet = lightingSets[backend->getCurrentFrameIndex()];
             RHIDescriptorWrite writes[3] = {
               { 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gAlbedo), gbufferSampler, nullptr, 0, 0 },
               { 1, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gNormal), gbufferSampler, nullptr, 0, 0 },
@@ -286,6 +302,7 @@ int main(int argc, char** argv) {
             backbuffer = b.write(backbuffer, RHI_USAGE_COLOR_ATTACHMENT);
           },
           [&](RGResources& res, void* cmd) {
+            void* presentSet = presentSets[backend->getCurrentFrameIndex()];
             RHIDescriptorWrite write{ 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(hdrColor), hdrSampler, nullptr, 0, 0 };
             backend->updateDescriptorSet(presentSet, &write, 1);
 
@@ -319,12 +336,12 @@ int main(int argc, char** argv) {
     rg.dumpJSON("graph.json");
 
     backend->destroySampler(hdrSampler);
-    backend->freeDescriptorSet(presentSet);
+    freePerFrameSets(backend, presentSets);
     backend->destroyPipeline(presentPipeline);
     backend->destroyDescriptorSetLayout(presentSetLayout);
 
     backend->destroySampler(gbufferSampler);
-    backend->freeDescriptorSet(lightingSet);
+    freePerFrameSets(backend, lightingSets);
     backend->destroyPipeline(lightingPipeline);
     backend->destroyDescriptorSetLayout(lightingSetLayout);
 

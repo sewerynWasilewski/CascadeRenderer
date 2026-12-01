@@ -80,9 +80,9 @@ public:
   void plan();
   void allocate(); 
   void execute(void* cmdBuf);
-  void dumpJSON(const char* path) const; 
-  void reset(); 
-  void destroy(); 
+  void dumpJSON(const char* path) const;
+  void reset();
+  void destroy();
 
 private:
   // Per-frame
@@ -95,6 +95,7 @@ private:
   std::vector<std::unique_ptr<RGPassExecute>> mExecutors;
   std::vector<void*>                          mGPUHandles;  // parallel to mResources
   std::vector<RHIUsage>                       mLastUsages;  // last GPU state per handle
+  std::vector<bool>                           mNeedsBind;   // true: compile() created a fresh handle this frame, not yet bound
   bool                                        mCompiled = false;
   u32                                         mEpoch    = 0; // detects cross-frame handle reuse
 
@@ -127,6 +128,8 @@ private:
 
   inline void destroyRHIHandle(RHIResourceKind kind, void* handle);
   inline void* createRHIHandle(RHIResourceKind kind, RHIResourceDesc desc);
+
+  inline bool isTransientInMemType(u32 resIndex, u32 memType) const;
 };
 
 // Read-only resource accessor passed into execute callbacks. Passes retrieve their concrete

@@ -55,10 +55,20 @@ struct IRHIBackend {
   virtual void  createSwapChain(void* nativeSurface, u32 framebufferWidth, u32 framebufferHeight) = 0;
   virtual void  beginFrame() = 0;
   virtual void  endFrame() = 0;
+  // Blocks until every frame-in-flight slot's GPU work has finished. For rare, one-off
+  // events only (e.g. resizing a persistent memory pool) - never call this every frame.
+  virtual void  waitIdle() = 0;
   virtual void* getCurrentCommandBuffer() const = 0;
   virtual void* getCurrentSwapchainTarget() const = 0;
-  virtual void* getCurrentSwapchainImage() const = 0; 
+  virtual void* getCurrentSwapchainImage() const = 0;
   virtual void  getSwapchainExtent(u32& width, u32& height) const = 0;
+
+  // Which frame-in-flight slot is currently being recorded (see beginFrame()). Any resource
+  // a caller updates every frame and binds into a command buffer (e.g. a descriptor set)
+  // must exist once per slot - updating a single shared instance races the other slot's
+  // still-pending GPU work.
+  virtual u32 getCurrentFrameIndex() const = 0;
+  virtual u32 getMaxFramesInFlight() const = 0;
   
   virtual void* createDescriptorSetLayout(const RHIDescriptorBinding* bindings, u32 bindingCount) = 0;
   virtual void  destroyDescriptorSetLayout(void* layoutHandle) = 0;

@@ -190,13 +190,32 @@ VkRHIBackend::VkRHIBackend() {
     throw std::runtime_error("Failed to create command pool.");
   }
 
+  VkCommandBuffer commandBuffers[kMaxFramesInFlight]{};
   VkCommandBufferAllocateInfo allocInfo{};
   allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
   allocInfo.commandPool = m_CommandPool;
   allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  allocInfo.commandBufferCount = 1;
-  if (vkAllocateCommandBuffers(mDevice, &allocInfo, &m_CommandBuffer) != VK_SUCCESS) {
+  allocInfo.commandBufferCount = kMaxFramesInFlight;
+  if (vkAllocateCommandBuffers(mDevice, &allocInfo, commandBuffers) != VK_SUCCESS) {
     throw std::runtime_error("Failed to allocate command buffers.");
+  }
+
+  VkSemaphoreCreateInfo semaphoreInfo{};
+  semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+
+  VkFenceCreateInfo fenceInfo{};
+  fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+  fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT; // signaled - the first beginFrame() must not wait on a fence nothing ever submitted
+
+  for (u32 i = 0; i < kMaxFramesInFlight; i++) {
+    m_Frames[i].commandBuffer = commandBuffers[i];
+    if (vkCreateSemaphore(mDevice, &semaphoreInfo, nullptr, &m_Frames[i].imageAvailableSemaphore) != VK_SUCCESS ||
+        vkCreateSemaphore(mDevice, &semaphoreInfo, nullptr, &m_Frames[i].renderFinishedSemaphore) != VK_SUCCESS) {
+      throw std::runtime_error("Failed to create frame-in-flight semaphores.");
+    }
+    if (vkCreateFence(mDevice, &fenceInfo, nullptr, &m_Frames[i].inFlightFence) != VK_SUCCESS) {
+      throw std::runtime_error("Failed to create frame-in-flight fence.");
+    }
   }
 }
 
@@ -220,13 +239,20 @@ VkRHIBackend::~VkRHIBackend() {
       m_DescriptorPool = VK_NULL_HANDLE;
     }
     
-    if (m_ImageAvailableSemaphore != VK_NULL_HANDLE) {
-      vkDestroySemaphore(mDevice, m_ImageAvailableSemaphore, nullptr);
-      m_ImageAvailableSemaphore = VK_NULL_HANDLE;
-    }
-    if (m_RenderFinishedSemaphore != VK_NULL_HANDLE) {
-      vkDestroySemaphore(mDevice, m_RenderFinishedSemaphore, nullptr);
-      m_RenderFinishedSemaphore = VK_NULL_HANDLE;
+    for (u32 i = 0; i < kMaxFramesInFlight; i++) {
+      FrameData& frame = m_Frames[i];
+      if (frame.imageAvailableSemaphore != VK_NULL_HANDLE) {
+        vkDestroySemaphore(mDevice, frame.imageAvailableSemaphore, nullptr);
+        frame.imageAvailableSemaphore = VK_NULL_HANDLE;
+      }
+      if (frame.renderFinishedSemaphore != VK_NULL_HANDLE) {
+        vkDestroySemaphore(mDevice, frame.renderFinishedSemaphore, nullptr);
+        frame.renderFinishedSemaphore = VK_NULL_HANDLE;
+      }
+      if (frame.inFlightFence != VK_NULL_HANDLE) {
+        vkDestroyFence(mDevice, frame.inFlightFence, nullptr);
+        frame.inFlightFence = VK_NULL_HANDLE;
+      }
     }
 
     for (auto imageView : m_SwapchainImageViews) {
@@ -595,21 +621,15 @@ void VkRHIBackend::createSwapChain(void* nativeSurface, u32 framebufferWidth, u3
 }
 
 void VkRHIBackend::beginFrame() {
-  VkSemaphoreCreateInfo semaphoreInfo{};
-  semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-  
-  if (m_ImageAvailableSemaphore == VK_NULL_HANDLE) {
-    if (vkCreateSemaphore(mDevice, &semaphoreInfo, nullptr, &m_ImageAvailableSemaphore) != VK_SUCCESS) {
-      throw std::runtime_error("Failed to create image available semaphore.");
-    }
-  }
+  FrameData& frame = m_Frames[m_CurrentFrame];
+  vkWaitForFences(mDevice, 1, &frame.inFlightFence, VK_TRUE, UINT64_MAX);
 
   VkResult result = vkAcquireNextImageKHR(
-    mDevice, 
-    m_Swapchain, 
-    UINT64_MAX, 
-    m_ImageAvailableSemaphore,
-    VK_NULL_HANDLE, 
+    mDevice,
+    m_Swapchain,
+    UINT64_MAX,
+    frame.imageAvailableSemaphore,
+    VK_NULL_HANDLE,
     &m_CurrentImageIndex
   );
 
@@ -617,13 +637,17 @@ void VkRHIBackend::beginFrame() {
     throw std::runtime_error("Failed to acquire swap chain image.");
   }
 
-  vkResetCommandBuffer(m_CommandBuffer, 0);
+  // Reset only after acquire succeeds, so a thrown exception above leaves the fence signaled.
+  vkResetFences(mDevice, 1, &frame.inFlightFence);
+
+  VkCommandBuffer commandBuffer = frame.commandBuffer;
+  vkResetCommandBuffer(commandBuffer, 0);
 
   VkCommandBufferBeginInfo beginInfo{};
   beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
   beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
-  if (vkBeginCommandBuffer(m_CommandBuffer, &beginInfo) != VK_SUCCESS) {
+  if (vkBeginCommandBuffer(commandBuffer, &beginInfo) != VK_SUCCESS) {
     throw std::runtime_error("Failed to begin recording command buffer.");
   }
 
@@ -639,10 +663,13 @@ void VkRHIBackend::beginFrame() {
     RHI_QUEUE_IGNORED,
     RHI_QUEUE_IGNORED,
   };
-  emitBarrier(info, m_CommandBuffer);
+  emitBarrier(info, commandBuffer);
 }
 
 void VkRHIBackend::endFrame() {
+  FrameData& frame = m_Frames[m_CurrentFrame];
+  VkCommandBuffer commandBuffer = frame.commandBuffer;
+
   // Overlay (ImGui) draws directly on the swapchain view after this point, outside RenderGraph -
   // see ideas.md #11. This is the one present-layout transition RenderGraph can't own yet.
   RHIBarrierInfo info{
@@ -655,37 +682,29 @@ void VkRHIBackend::endFrame() {
     RHI_QUEUE_IGNORED,
     RHI_QUEUE_IGNORED,
   };
-  emitBarrier(info, m_CommandBuffer);
+  emitBarrier(info, commandBuffer);
 
-  if (vkEndCommandBuffer(m_CommandBuffer) != VK_SUCCESS) {
+  if (vkEndCommandBuffer(commandBuffer) != VK_SUCCESS) {
     throw std::runtime_error("Failed to record command buffer.");
-  }
-
-  if (m_RenderFinishedSemaphore == VK_NULL_HANDLE) {
-    VkSemaphoreCreateInfo semaphoreInfo{};
-    semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-    if (vkCreateSemaphore(mDevice, &semaphoreInfo, nullptr, &m_RenderFinishedSemaphore) != VK_SUCCESS) {
-      throw std::runtime_error("Failed to create render finished semaphore.");
-    }
   }
 
   VkSubmitInfo submitInfo{};
   submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 
-  VkSemaphore waitSemaphores[] = { m_ImageAvailableSemaphore };
+  VkSemaphore waitSemaphores[] = { frame.imageAvailableSemaphore };
   VkPipelineStageFlags waitStages[] = { VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT };
   submitInfo.waitSemaphoreCount = 1;
   submitInfo.pWaitSemaphores = waitSemaphores;
   submitInfo.pWaitDstStageMask = waitStages;
 
   submitInfo.commandBufferCount = 1;
-  submitInfo.pCommandBuffers = &m_CommandBuffer;
+  submitInfo.pCommandBuffers = &commandBuffer;
 
-  VkSemaphore signalSemaphores[] = { m_RenderFinishedSemaphore };
+  VkSemaphore signalSemaphores[] = { frame.renderFinishedSemaphore };
   submitInfo.signalSemaphoreCount = 1;
   submitInfo.pSignalSemaphores = signalSemaphores;
 
-  if (vkQueueSubmit(mGraphicsQueue, 1, &submitInfo, VK_NULL_HANDLE) != VK_SUCCESS) {
+  if (vkQueueSubmit(mGraphicsQueue, 1, &submitInfo, frame.inFlightFence) != VK_SUCCESS) {
     throw std::runtime_error("Failed to submit draw command buffer.");
   }
 
@@ -705,7 +724,7 @@ void VkRHIBackend::endFrame() {
     throw std::runtime_error("Failed to present swap chain image.");
   }
 
-  vkQueueWaitIdle(mGraphicsQueue);
+  m_CurrentFrame = (m_CurrentFrame + 1) % kMaxFramesInFlight;
 }
 
 void* VkRHIBackend::getCurrentSwapchainTarget() const {

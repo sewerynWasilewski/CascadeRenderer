@@ -60,6 +60,7 @@ public:
              u32 firstVertex, u32 firstInstance) override;
   void beginFrame() override;
   void endFrame() override;
+  void waitIdle() override { vkDeviceWaitIdle(mDevice); }
   void createSwapChain(void* nativeSurface, u32 framebufferWidth, u32 framebufferHeight) override;
 
   void* createDescriptorSetLayout(const RHIDescriptorBinding* bindings, u32 bindingCount) override;
@@ -69,7 +70,9 @@ public:
   void  updateDescriptorSet(void* setHandle, const RHIDescriptorWrite* writes, u32 writeCount) override;
   void  bindDescriptorSet(void* cmdBuf, void* pipelineHandle, u32 setIndex, void* setHandle) override;
 
-  void* getCurrentCommandBuffer()    const override { return m_CommandBuffer; }
+  void* getCurrentCommandBuffer()    const override { return m_Frames[m_CurrentFrame].commandBuffer; }
+  u32   getCurrentFrameIndex()       const override { return m_CurrentFrame; }
+  u32   getMaxFramesInFlight()       const override { return kMaxFramesInFlight; }
   void* getCurrentSwapchainTarget()  const override;
   void* getCurrentSwapchainImage() const override;
   void  getSwapchainExtent(u32& width, u32& height) const override {
@@ -86,9 +89,22 @@ private:
 
   bool checkValidationLayerSupport();
 
+  // Frames in flight: CPU can be recording slot (frameIndex % kMaxFramesInFlight) while
+  // the GPU is still working through a previous slot's submission, instead of the whole
+  // queue stalling every frame. See ideas.md #14.
+  static constexpr u32 kMaxFramesInFlight = 2;
+  u32 m_CurrentFrame = 0;
+
+  struct FrameData {
+    VkCommandBuffer commandBuffer        = VK_NULL_HANDLE;
+    VkFence         inFlightFence        = VK_NULL_HANDLE;
+    VkSemaphore     imageAvailableSemaphore = VK_NULL_HANDLE;
+    VkSemaphore     renderFinishedSemaphore = VK_NULL_HANDLE;
+  };
+  FrameData m_Frames[kMaxFramesInFlight];
+
   VkSurfaceKHR m_Surface          = VK_NULL_HANDLE;
   VkCommandPool m_CommandPool     = VK_NULL_HANDLE;
-  VkCommandBuffer m_CommandBuffer = VK_NULL_HANDLE;
   VkInstance               mInstance       = VK_NULL_HANDLE;
   VkDebugUtilsMessengerEXT mDebugMessenger = VK_NULL_HANDLE;
   VkPhysicalDevice         mPhysicalDevice = VK_NULL_HANDLE;
@@ -103,8 +119,6 @@ private:
   uint32_t m_CurrentImageIndex = 0;
   VkFormat m_SwapchainImageFormat = VK_FORMAT_UNDEFINED;
   VkExtent2D m_SwapchainExtent = {0, 0};
-  VkSemaphore m_ImageAvailableSemaphore = VK_NULL_HANDLE;
-  VkSemaphore m_RenderFinishedSemaphore = VK_NULL_HANDLE;
   bool m_InRendering = false; // true between vkCmdBeginRendering and vkCmdEndRendering - passes with no color attachment skip both
   VkDescriptorPool m_DescriptorPool = VK_NULL_HANDLE;
   std::vector<VkDescriptorSetLayout> m_DescriptorSetLayouts;

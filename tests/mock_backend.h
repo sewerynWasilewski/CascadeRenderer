@@ -28,7 +28,10 @@ struct MockBackend : IRHIBackend {
   void           createSwapChain(void*, u32, u32)                   override {}
   void           beginFrame()                                      override {}
   void           endFrame()                                        override {}
+  void           waitIdle()                                        override {}
   void*          getCurrentCommandBuffer()                    const override { return nullptr; }
+  u32            getCurrentFrameIndex()                       const override { return 0; }
+  u32            getMaxFramesInFlight()                       const override { return 1; }
   void*          getCurrentSwapchainTarget()                  const override { return nullptr; }
   void*          getCurrentSwapchainImage()                   const override { return nullptr; }
   void           getSwapchainExtent(u32& w, u32& h)           const override { w = 0; h = 0; }
