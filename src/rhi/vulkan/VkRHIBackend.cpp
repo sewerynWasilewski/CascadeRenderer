@@ -553,6 +553,13 @@ void VkRHIBackend::createSwapChain(void* nativeSurface, u32 framebufferWidth, u3
   SwapChainSupportDetails swapChainSupport = querySwapChainSupport(mPhysicalDevice, m_Surface);
 
   VkSurfaceFormatKHR surfaceFormat = chooseSwapSurfaceFormat(swapChainSupport.formats);
+  if (surfaceFormat.format != VK_FORMAT_B8G8R8A8_SRGB || surfaceFormat.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+    // present.frag writes linear color and relies on the swapchain view being an _SRGB
+    // format for the hardware to gamma-encode on store - a non-SRGB surface would present
+    // too dark with no corrective path left anywhere in the pipeline.
+    throw std::runtime_error("createSwapChain: surface has no VK_FORMAT_B8G8R8A8_SRGB + "
+                              "VK_COLOR_SPACE_SRGB_NONLINEAR_KHR format - present.frag assumes one.");
+  }
   VkPresentModeKHR presentMode = chooseSwapPresentMode(swapChainSupport.presentModes);
   VkExtent2D extent = chooseSwapExtent(swapChainSupport.capabilities, framebufferWidth, framebufferHeight);
 
