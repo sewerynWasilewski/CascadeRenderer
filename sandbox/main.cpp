@@ -79,6 +79,24 @@ void freePerFrameSets(IRHIBackend* backend, const std::vector<void*>& sets) {
   for (void* set : sets) backend->freeDescriptorSet(set);
 }
 
+struct GBufferPushConstants {
+  glm::mat4 mvp;
+  glm::mat4 model;
+};
+
+struct LightingPushConstants {
+  glm::mat4 invViewProj;
+  glm::vec4 lightDirToLight;
+  glm::vec4 lightColorIntensity;
+  glm::vec4 cameraPosition;
+  glm::vec4 ambient;
+};
+
+struct PresentPushConstants {
+  float exposure;
+  int   debugMode; // 0 = lit, 1 = albedo, 2 = normal, 3 = depth
+};
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -142,7 +160,7 @@ int main(int argc, char** argv) {
     gbufferPipelineDesc.colorFormats[1]       = RHI_FORMAT_RGBA16_FLOAT; // normal - needs negative components, UNORM would clamp them
     gbufferPipelineDesc.colorAttachmentCount  = 2;
     gbufferPipelineDesc.depthFormat           = RHI_FORMAT_D32_FLOAT;
-    gbufferPipelineDesc.pushConstantSize      = sizeof(glm::mat4) * 2; // mvp + model
+    gbufferPipelineDesc.pushConstantSize      = sizeof(GBufferPushConstants);
     gbufferPipelineDesc.vertexAttributes      = cubeAttributes;
     gbufferPipelineDesc.vertexAttributeCount  = 3;
     gbufferPipelineDesc.vertexStride          = sizeof(Vertex);
@@ -161,7 +179,7 @@ int main(int argc, char** argv) {
     lightingPipelineDesc.fragmentShaderPath   = SHADER_DIR "/lighting.frag.spv";
     lightingPipelineDesc.colorFormats[0]      = RHI_FORMAT_RGBA16_FLOAT;
     lightingPipelineDesc.colorAttachmentCount = 1;
-    lightingPipelineDesc.pushConstantSize     = sizeof(glm::mat4) + sizeof(glm::vec4) * 4;
+    lightingPipelineDesc.pushConstantSize     = sizeof(LightingPushConstants);
     lightingPipelineDesc.pushConstantStages   = RHI_SHADER_STAGE_FRAGMENT;
     lightingPipelineDesc.descriptorSetLayout  = lightingSetLayout;
     lightingPipelineDesc.cullMode             = RHI_CULL_NONE;
@@ -188,7 +206,7 @@ int main(int argc, char** argv) {
     presentPipelineDesc.fragmentShaderPath   = SHADER_DIR "/present.frag.spv";
     presentPipelineDesc.colorFormats[0]      = RHI_FORMAT_BGRA8_SRGB; // matches chooseSwapSurfaceFormat()'s preferred format
     presentPipelineDesc.colorAttachmentCount = 1;
-    presentPipelineDesc.pushConstantSize     = sizeof(float);
+    presentPipelineDesc.pushConstantSize     = sizeof(PresentPushConstants);
     presentPipelineDesc.pushConstantStages   = RHI_SHADER_STAGE_FRAGMENT;
     presentPipelineDesc.descriptorSetLayout  = presentSetLayout;
     presentPipelineDesc.cullMode             = RHI_CULL_NONE;
@@ -210,6 +228,10 @@ int main(int argc, char** argv) {
     const glm::vec4 kAmbient             = glm::vec4(0.03f, 0.03f, 0.05f, 1.0f);
 
     initDebugUI(renderer, window);
+    rg.setProfilingEnabled(true);
+
+    int debugViewMode = 0; // 0 = lit, 1 = albedo, 2 = normal, 3 = depth
+    const char* kDebugViewModes[] = { "Lit", "Albedo", "Normal", "Depth" };
 
     uint64_t frameCount = 0;
 
@@ -253,7 +275,7 @@ int main(int argc, char** argv) {
             backend->bindPipeline(cmd, gbufferPipeline);
             backend->bindVertexBuffer(cmd, vertexBuffer, 0);
             backend->bindIndexBuffer(cmd, indexBuffer, 0);
-            struct { glm::mat4 mvp; glm::mat4 model; } pc{ mvp, model };
+            GBufferPushConstants pc{ mvp, model };
             backend->pushConstants(cmd, gbufferPipeline, RHI_SHADER_STAGE_VERTEX, 0, sizeof(pc), &pc);
             backend->drawIndexed(cmd, static_cast<u32>(indices.size()), 1, 0, 0, 0);
           }
@@ -278,13 +300,7 @@ int main(int argc, char** argv) {
             backend->bindPipeline(cmd, lightingPipeline);
             backend->bindDescriptorSet(cmd, lightingPipeline, 0, lightingSet);
 
-            struct {
-              glm::mat4 invViewProj;
-              glm::vec4 lightDirToLight;
-              glm::vec4 lightColorIntensity;
-              glm::vec4 cameraPosition;
-              glm::vec4 ambient;
-            } pc{
+            LightingPushConstants pc{
               glm::inverse(camera.viewProjection()),
               kLightDirToLight,
               kLightColorIntensity,
@@ -298,19 +314,33 @@ int main(int argc, char** argv) {
 
         rg.addPass("Present", RG_PASS_RASTER,
           [&](RenderGraph::PassBuilder& b) {
-            hdrColor  = b.read(hdrColor, RHI_USAGE_SAMPLED_TEXTURE);
+            switch (debugViewMode) {
+              case 1:  gAlbedo  = b.read(gAlbedo,  RHI_USAGE_SAMPLED_TEXTURE); break;
+              case 2:  gNormal  = b.read(gNormal,  RHI_USAGE_SAMPLED_TEXTURE); break;
+              case 3:  gDepth   = b.read(gDepth,   RHI_USAGE_SAMPLED_TEXTURE); break;
+              default: hdrColor = b.read(hdrColor, RHI_USAGE_SAMPLED_TEXTURE); break;
+            }
             backbuffer = b.write(backbuffer, RHI_USAGE_COLOR_ATTACHMENT);
           },
           [&](RGResources& res, void* cmd) {
+            void* source;
+            void* sampler;
+            switch (debugViewMode) {
+              case 1:  source = res.get(gAlbedo);  sampler = gbufferSampler; break;
+              case 2:  source = res.get(gNormal);  sampler = gbufferSampler; break;
+              case 3:  source = res.get(gDepth);   sampler = gbufferSampler; break;
+              default: source = res.get(hdrColor); sampler = hdrSampler;    break;
+            }
+
             void* presentSet = presentSets[backend->getCurrentFrameIndex()];
-            RHIDescriptorWrite write{ 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(hdrColor), hdrSampler, nullptr, 0, 0 };
+            RHIDescriptorWrite write{ 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, source, sampler, nullptr, 0, 0 };
             backend->updateDescriptorSet(presentSet, &write, 1);
 
             backend->bindPipeline(cmd, presentPipeline);
             backend->bindDescriptorSet(cmd, presentPipeline, 0, presentSet);
 
-            const float exposure = 1.0f;
-            backend->pushConstants(cmd, presentPipeline, RHI_SHADER_STAGE_FRAGMENT, 0, sizeof(exposure), &exposure);
+            PresentPushConstants pc{ 1.0f, debugViewMode };
+            backend->pushConstants(cmd, presentPipeline, RHI_SHADER_STAGE_FRAGMENT, 0, sizeof(pc), &pc);
             backend->draw(cmd, 3, 1, 0, 0);
           }
         );
@@ -327,6 +357,15 @@ int main(int argc, char** argv) {
       ImGui::Begin("Cascade Renderer Debug");
       ImGui::Text("FPS: %.1f", ImGui::GetIO().Framerate);
       ImGui::Text("Frame: %llu", frameCount++);
+
+      ImGui::Combo("View", &debugViewMode, kDebugViewModes, IM_ARRAYSIZE(kDebugViewModes));
+
+      ImGui::Separator();
+      ImGui::Text("GPU timings:");
+      for (const RGPassTiming& t : rg.passTimings()) {
+        ImGui::Text("  %-10s %.3f ms", t.name, t.gpuTimeMs);
+      }
+
       ImGui::End();
       renderDebugUI(renderer);
 

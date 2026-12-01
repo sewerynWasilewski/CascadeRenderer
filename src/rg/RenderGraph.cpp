@@ -528,9 +528,54 @@ void RenderGraph::allocate() {
   } 
 }
 
+u32 RenderGraph::beginProfiling(void* cmdBuf, u32 passCount) {
+  if (!mProfilingEnabled || passCount == 0) return 0;
+
+  const u32 frameSlot      = mBackend->getCurrentFrameIndex();
+  const u32 slotCount      = mBackend->getMaxFramesInFlight();
+  const u32 queriesPerSlot = passCount * 2;
+  const u32 neededTotal    = queriesPerSlot * slotCount;
+
+  if (neededTotal > mQueryPoolCapacity) {
+    if (mQueryPool) mBackend->destroyQueryPool(mQueryPool);
+    mQueryPool = mBackend->createTimestampQueryPool(neededTotal);
+    mQueryPoolCapacity = neededTotal;
+    mQueriesPerSlot = queriesPerSlot;
+    mLastQueryPassNamesPerSlot.assign(slotCount, {});
+  } else if (mLastQueryPassNamesPerSlot[frameSlot].size() == passCount) {
+    const u32 base = frameSlot * mQueriesPerSlot;
+    std::vector<u64> raw(queriesPerSlot);
+    if (mBackend->getTimestampResults(mQueryPool, base, queriesPerSlot, raw.data())) {
+      const double periodNs = mBackend->getTimestampPeriodNs();
+      mPassTimings.clear();
+      mPassTimings.reserve(passCount);
+      for (u32 gi = 0; gi < passCount; gi++) {
+        const u64 ticks = raw[gi * 2 + 1] - raw[gi * 2];
+        mPassTimings.push_back({ mLastQueryPassNamesPerSlot[frameSlot][gi], static_cast<float>(ticks * periodNs / 1e6) });
+      }
+    }
+  }
+
+  const u32 queryBase = frameSlot * mQueriesPerSlot;
+  mBackend->resetQueryPool(cmdBuf, mQueryPool, queryBase, queriesPerSlot);
+  return queryBase;
+}
+
+void RenderGraph::endProfiling(u32 passCount) {
+  if (!mProfilingEnabled || passCount == 0) return;
+
+  const u32 frameSlot = mBackend->getCurrentFrameIndex();
+  mLastQueryPassNamesPerSlot[frameSlot].clear();
+  mLastQueryPassNamesPerSlot[frameSlot].reserve(passCount);
+  for (u32 gi = 0; gi < passCount; gi++) mLastQueryPassNamesPerSlot[frameSlot].push_back(mPasses[mSortedPasses[gi]].name);
+}
+
 void RenderGraph::execute(void* cmdBuf) {
   assert(mBackend);
   assert(mCompiled && "call compile() before execute()");
+
+  const u32 passCount = static_cast<u32>(mSortedPasses.size());
+  const u32 queryBase  = beginProfiling(cmdBuf, passCount);
 
   // TO DO: Loop can be optimized, currently time complexity is O(P*B)
   // TO DO: Currently execute doesnt support cross-queue barrier (semaphores), later needs implemntation
@@ -578,11 +623,15 @@ void RenderGraph::execute(void* cmdBuf) {
       }
     }
 
+    if (mProfilingEnabled) mBackend->writeTimestamp(cmdBuf, mQueryPool, queryBase + gi * 2, true);
     mBackend->beginPass(cmdBuf, rhiType, colorAttachments, colorAttachmentCount, depthAttachment);
     RGResources res(*this);
     mExecutors[passId]->execute(res, cmdBuf);
     mBackend->endPass(cmdBuf);
+    if (mProfilingEnabled) mBackend->writeTimestamp(cmdBuf, mQueryPool, queryBase + gi * 2 + 1, false);
   }
+
+  endProfiling(passCount);
 }
 
 void RenderGraph::dumpJSON(const char* path) const {
@@ -680,7 +729,11 @@ void RenderGraph::destroy() {
     mResourcePool.flush();
     for (auto& pool : mMemoryPools)
       if (pool.size > 0) mBackend->freePool(pool);
+    if (mQueryPool) mBackend->destroyQueryPool(mQueryPool);
   }
+  mQueryPool = nullptr;
+  mQueryPoolCapacity = 0;
+  mQueriesPerSlot = 0;
 
   for(auto& [key, persistentEntry] : mPersistentResources)
     destroyRHIHandle(persistentEntry.kind, persistentEntry.handle);

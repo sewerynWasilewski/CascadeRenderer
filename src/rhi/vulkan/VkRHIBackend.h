@@ -70,6 +70,13 @@ public:
   void  updateDescriptorSet(void* setHandle, const RHIDescriptorWrite* writes, u32 writeCount) override;
   void  bindDescriptorSet(void* cmdBuf, void* pipelineHandle, u32 setIndex, void* setHandle) override;
 
+  void*  createTimestampQueryPool(u32 queryCount) override;
+  void   destroyQueryPool(void* pool) override;
+  void   resetQueryPool(void* cmdBuf, void* pool, u32 firstQuery, u32 queryCount) override;
+  void   writeTimestamp(void* cmdBuf, void* pool, u32 query, bool isStart) override;
+  bool   getTimestampResults(void* pool, u32 firstQuery, u32 queryCount, u64* outTimestamps) override;
+  double getTimestampPeriodNs() const override;
+
   void* getCurrentCommandBuffer()    const override { return m_Frames[m_CurrentFrame].commandBuffer; }
   u32   getCurrentFrameIndex()       const override { return m_CurrentFrame; }
   u32   getMaxFramesInFlight()       const override { return kMaxFramesInFlight; }

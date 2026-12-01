@@ -15,6 +15,11 @@
 #include "TransientResourcePool.h"
 #include "rhi/IRHIBackend.h"
 
+struct RGPassTiming {
+  const char* name;
+  float       gpuTimeMs;
+};
+
 class RenderGraph {
   friend class RGResources;
 public:
@@ -84,6 +89,13 @@ public:
   void reset();
   void destroy();
 
+  // GPU timestamp profiling (two queries per pass) - see RenderGraph::execute() for how
+  // results get read back a frame late. passTimings() reflects the PREVIOUS frame's passes
+  // until profiling has been running for at least one full frame.
+  void setProfilingEnabled(bool enabled) { mProfilingEnabled = enabled; }
+  bool profilingEnabled() const { return mProfilingEnabled; }
+  const std::vector<RGPassTiming>& passTimings() const { return mPassTimings; }
+
 private:
   // Per-frame
   std::vector<RGPassData>                     mPasses;
@@ -109,6 +121,13 @@ private:
   IRHIBackend*          mBackend = nullptr;
   TransientResourcePool mResourcePool;
 
+  bool                      mProfilingEnabled  = false;
+  void*                     mQueryPool         = nullptr;
+  u32                       mQueryPoolCapacity = 0; // total queries across all slots
+  u32                       mQueriesPerSlot    = 0; // 2x the pass count the pool was sized for
+  std::vector<std::vector<const char*>> mLastQueryPassNamesPerSlot; // indexed by frame slot
+  std::vector<RGPassTiming> mPassTimings;
+
   struct RGPersistentEntry {
     void*           handle;
     RHIResourceKind kind;
@@ -130,6 +149,9 @@ private:
   inline void* createRHIHandle(RHIResourceKind kind, RHIResourceDesc desc);
 
   inline bool isTransientInMemType(u32 resIndex, u32 memType) const;
+
+  u32  beginProfiling(void* cmdBuf, u32 passCount);
+  void endProfiling(u32 passCount);
 };
 
 // Read-only resource accessor passed into execute callbacks. Passes retrieve their concrete

@@ -78,5 +78,16 @@ struct IRHIBackend {
   virtual void  updateDescriptorSet(void* setHandle, const RHIDescriptorWrite* writes, u32 writeCount) = 0;
   virtual void  bindDescriptorSet(void* cmdBuf, void* pipelineHandle, u32 setIndex, void* setHandle) = 0;
 
+  // Minimal GPU timestamp profiling - one pool shared across a frame's passes, two
+  // queries (start/end) per pass. getTimestampResults() blocks (VK_QUERY_RESULT_WAIT_BIT
+  // equivalent) until the requested range is ready, so callers should only read back a
+  // pool from an already-submitted, long-finished frame (see RenderGraph::execute()).
+  virtual void* createTimestampQueryPool(u32 queryCount) = 0;
+  virtual void  destroyQueryPool(void* pool) = 0;
+  virtual void  resetQueryPool(void* cmdBuf, void* pool, u32 firstQuery, u32 queryCount) = 0;
+  virtual void  writeTimestamp(void* cmdBuf, void* pool, u32 query, bool isStart) = 0;
+  virtual bool  getTimestampResults(void* pool, u32 firstQuery, u32 queryCount, u64* outTimestamps) = 0;
+  virtual double getTimestampPeriodNs() const = 0;
+
   virtual const void* getNativeHandles() const = 0;
 };

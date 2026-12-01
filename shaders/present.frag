@@ -3,14 +3,29 @@
 layout(location = 0) in vec2 inUv;
 layout(location = 0) out vec4 outColor;
 
-layout(set = 0, binding = 0) uniform sampler2D hdrColor;
+layout(set = 0, binding = 0) uniform sampler2D sourceColor;
 
 layout(push_constant) uniform PushConstants {
   float exposure;
+  int debugMode; // 0 = lit (tonemap), 1 = albedo, 2 = normal, 3 = depth
 } pc;
 
 void main() {
-  vec3 hdr = texture(hdrColor, inUv).rgb;
+  if (pc.debugMode == 1) {
+    outColor = vec4(texture(sourceColor, inUv).rgb, 1.0);
+    return;
+  }
+  if (pc.debugMode == 2) {
+    vec3 n = normalize(texture(sourceColor, inUv).rgb);
+    outColor = vec4(n * 0.5 + 0.5, 1.0);
+    return;
+  }
+  if (pc.debugMode == 3) {
+    outColor = vec4(vec3(texture(sourceColor, inUv).r), 1.0);
+    return;
+  }
+
+  vec3 hdr = texture(sourceColor, inUv).rgb;
   vec3 mapped = hdr * pc.exposure;
   mapped = mapped / (mapped + vec3(1.0));
 

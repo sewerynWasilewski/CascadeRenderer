@@ -1469,3 +1469,49 @@ void VkRHIBackend::bindDescriptorSet(void* cmdBuf, void* pipelineHandle, u32 set
 
   vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, setIndex, 1, &set, 0, nullptr);
 }
+
+void* VkRHIBackend::createTimestampQueryPool(u32 queryCount) {
+  VkQueryPoolCreateInfo poolInfo{};
+  poolInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+  poolInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+  poolInfo.queryCount = queryCount;
+
+  VkQueryPool pool = VK_NULL_HANDLE;
+  if (vkCreateQueryPool(mDevice, &poolInfo, nullptr, &pool) != VK_SUCCESS) {
+    throw std::runtime_error("Failed to create timestamp query pool.");
+  }
+  return pool;
+}
+
+void VkRHIBackend::destroyQueryPool(void* pool) {
+  if (pool == nullptr) return;
+  vkDestroyQueryPool(mDevice, static_cast<VkQueryPool>(pool), nullptr);
+}
+
+void VkRHIBackend::resetQueryPool(void* cmdBuf, void* pool, u32 firstQuery, u32 queryCount) {
+  VkCommandBuffer commandBuffer = static_cast<VkCommandBuffer>(cmdBuf);
+  assert(commandBuffer != VK_NULL_HANDLE && "resetQueryPool: caller must pass the command buffer it is recording into");
+  vkCmdResetQueryPool(commandBuffer, static_cast<VkQueryPool>(pool), firstQuery, queryCount);
+}
+
+void VkRHIBackend::writeTimestamp(void* cmdBuf, void* pool, u32 query, bool isStart) {
+  VkCommandBuffer commandBuffer = static_cast<VkCommandBuffer>(cmdBuf);
+  assert(commandBuffer != VK_NULL_HANDLE && "writeTimestamp: caller must pass the command buffer it is recording into");
+  const VkPipelineStageFlags2 stage = isStart ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+  vkCmdWriteTimestamp2(commandBuffer, stage, static_cast<VkQueryPool>(pool), query);
+}
+
+bool VkRHIBackend::getTimestampResults(void* pool, u32 firstQuery, u32 queryCount, u64* outTimestamps) {
+  const VkResult result = vkGetQueryPoolResults(
+    mDevice, static_cast<VkQueryPool>(pool), firstQuery, queryCount,
+    queryCount * sizeof(u64), outTimestamps, sizeof(u64),
+    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT
+  );
+  return result == VK_SUCCESS;
+}
+
+double VkRHIBackend::getTimestampPeriodNs() const {
+  VkPhysicalDeviceProperties props;
+  vkGetPhysicalDeviceProperties(mPhysicalDevice, &props);
+  return static_cast<double>(props.limits.timestampPeriod);
+}

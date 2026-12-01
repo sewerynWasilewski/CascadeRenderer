@@ -42,4 +42,10 @@ struct MockBackend : IRHIBackend {
   void           freeDescriptorSet(void*)                                    override {}
   void           updateDescriptorSet(void*, const RHIDescriptorWrite*, u32)  override {}
   void           bindDescriptorSet(void*, void*, u32, void*)                 override {}
+  void*          createTimestampQueryPool(u32)                              override { return reinterpret_cast<void*>(0xDEAD); }
+  void           destroyQueryPool(void*)                                    override {}
+  void           resetQueryPool(void*, void*, u32, u32)                     override {}
+  void           writeTimestamp(void*, void*, u32, bool)                    override {}
+  bool           getTimestampResults(void*, u32, u32, u64*)                 override { return false; }
+  double         getTimestampPeriodNs()                                const override { return 1.0; }
 };
