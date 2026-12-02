@@ -7,7 +7,10 @@ layout(location = 0) out vec4 outAlbedo;
 layout(location = 1) out vec4 outNormal;
 
 void main() {
-  outAlbedo = vec4(inUv, 0.0, 1.0);
+  // UVs are a debug albedo. Models that ship without usable UVs (all zero, like
+  // many OBJ exports) would otherwise render black - fall back to neutral grey.
+  vec3 albedo = length(inUv) > 1e-4 ? vec3(inUv, 0.0) : vec3(0.8);
+  outAlbedo = vec4(albedo, 1.0);
 
   outNormal = vec4(normalize(inNormal), 1.0);
 }
