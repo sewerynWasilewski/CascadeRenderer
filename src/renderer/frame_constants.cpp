@@ -12,6 +12,23 @@ std::vector<MeshDraw> buildMeshDraws(const Scene& scene) {
   return draws;
 }
 
+SceneBounds computeSceneBounds(const Scene& scene) {
+  if (scene.vertices.empty()) return SceneBounds{};
+
+  glm::vec3 lo = scene.vertices.front().position;
+  glm::vec3 hi = lo;
+  for (const Vertex& vertex : scene.vertices) {
+    lo = glm::min(lo, vertex.position);
+    hi = glm::max(hi, vertex.position);
+  }
+
+  SceneBounds bounds;
+  bounds.center = (lo + hi) * 0.5f;
+  bounds.radius = glm::length(hi - lo) * 0.5f;
+  if (bounds.radius < 1e-4f) bounds.radius = 1e-4f;
+  return bounds;
+}
+
 LightingPC makeLightingConstants(const Scene& scene) {
   LightingPC pc{};
   pc.invViewProj         = glm::inverse(scene.camera.viewProjection());

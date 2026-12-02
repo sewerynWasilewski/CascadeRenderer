@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <vector>
 #include <cstddef>
 #include <cstdio>
@@ -36,12 +37,23 @@ void printSceneStats(const char* path, const Scene& scene) {
   }
 }
 
+void frameCamera(Scene& scene) {
+  const SceneBounds bounds = computeSceneBounds(scene);
+  const float tanHalfFov = std::tan(glm::radians(scene.camera.fovY() * 0.5f));
+  const float distance   = bounds.radius / std::max(tanHalfFov, 1e-3f) * 1.5f;
+
+  scene.camera.setPosition(bounds.center + glm::vec3(0.0f, 0.0f, distance));
+  scene.camera.setRotation(-90.0f, 0.0f);
+}
+
 void drawScenePanel(Scene& scene, const char* modelPath) {
   ImGui::Text("Scene: %s", modelPath ? modelPath : "(empty)");
   ImGui::Text("Meshes: %u  Vertices: %u  Indices: %u",
               static_cast<unsigned>(scene.meshes.size()),
               static_cast<unsigned>(scene.vertices.size()),
               static_cast<unsigned>(scene.indices.size()));
+
+  if (ImGui::Button("Frame model")) frameCamera(scene);
 
   if (ImGui::CollapsingHeader("Camera", ImGuiTreeNodeFlags_DefaultOpen)) {
     glm::vec3 position = scene.camera.position();
@@ -194,6 +206,8 @@ int main(int argc, char** argv) {
                                       : static_cast<u64>(sizeof(cubeIndicesData));
     const u32  uploadedIndexCount = hasModel ? static_cast<u32>(scene.indices.size())
                                              : static_cast<u32>(cubeIndicesData.size());
+
+    if (hasModel) frameCamera(scene);
 
     void* vertexBuffer = uploadBuffer(backend, vertexData, vertexBytes, RHI_USAGE_VERTEX_BUFFER);
     void* indexBuffer  = uploadBuffer(backend, indexData, indexBytes, RHI_USAGE_INDEX_BUFFER);

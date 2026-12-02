@@ -60,6 +60,27 @@ TEST_CASE("makeLightingConstants packs camera, light and ambient") {
   checkMat4(pc.invViewProj * scene.camera.viewProjection(), glm::mat4(1.0f), 1e-4f);
 }
 
+TEST_CASE("computeSceneBounds returns unit bounds for an empty scene") {
+  Scene scene;
+  const SceneBounds bounds = computeSceneBounds(scene);
+  CHECK(bounds.center.x == 0.0f);
+  CHECK(bounds.center.y == 0.0f);
+  CHECK(bounds.center.z == 0.0f);
+  CHECK(near(bounds.radius, 1.0f));
+}
+
+TEST_CASE("computeSceneBounds centers the AABB and returns half its diagonal") {
+  Scene scene;
+  scene.vertices.push_back(Vertex{ glm::vec3(0.0f), glm::vec3(0.0f, 1.0f, 0.0f), glm::vec2(0.0f) });
+  scene.vertices.push_back(Vertex{ glm::vec3(2.0f, 4.0f, 6.0f), glm::vec3(0.0f, 1.0f, 0.0f), glm::vec2(0.0f) });
+
+  const SceneBounds bounds = computeSceneBounds(scene);
+  CHECK(near(bounds.center.x, 1.0f));
+  CHECK(near(bounds.center.y, 2.0f));
+  CHECK(near(bounds.center.z, 3.0f));
+  CHECK(near(bounds.radius, glm::length(glm::vec3(2.0f, 4.0f, 6.0f)) * 0.5f));
+}
+
 TEST_CASE("makePresentConstants forwards exposure and debug mode") {
   CHECK(near(makePresentConstants(0.75f).exposure, 0.75f));
   CHECK(near(makePresentConstants().exposure, 1.0f));

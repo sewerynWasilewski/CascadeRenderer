@@ -13,6 +13,12 @@ struct MeshDraw {
   u32       indexCount;
 };
 
+struct SceneBounds {
+  glm::vec3 center{0.0f};
+  float     radius = 1.0f;
+};
+
 std::vector<MeshDraw> buildMeshDraws(const Scene& scene);
+SceneBounds           computeSceneBounds(const Scene& scene);
 LightingPC            makeLightingConstants(const Scene& scene);
 PresentPC             makePresentConstants(float exposure = 1.0f, i32 debugMode = 0);
