@@ -16,6 +16,7 @@
 #include "renderer/model_loader.h"
 
 #include "app/debug_ui.h"
+#include "app/gpu_profiler_ui.h"
 #include <imgui.h>
 
 namespace {
@@ -233,6 +234,7 @@ int main(int argc, char** argv) {
 
     int debugViewMode = 0; // 0 = lit, 1 = albedo, 2 = normal, 3 = depth
     const char* kDebugViewModes[] = { "Lit", "Albedo", "Normal", "Depth" };
+    GpuHistory gpuHistory;
 
     uint64_t frameCount = 0;
     double lastTime = glfwGetTime();
@@ -372,10 +374,10 @@ int main(int argc, char** argv) {
       ImGui::Combo("View", &debugViewMode, kDebugViewModes, IM_ARRAYSIZE(kDebugViewModes));
 
       ImGui::Separator();
-      ImGui::Text("GPU timings:");
-      for (const RGPassTiming& t : rg.passTimings()) {
-        ImGui::Text("  %-10s %.3f ms", t.name, t.gpuTimeMs);
-      }
+      ImGui::Text("GPU");
+      ImGui::Dummy(ImVec2(0.0f, 4.0f));
+      pushGpuHistorySample(gpuHistory, rg.passTimings());
+      renderGpuHistoryGraph(gpuHistory);
 
       ImGui::End();
       renderDebugUI(renderer);
