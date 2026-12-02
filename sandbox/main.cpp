@@ -2,6 +2,7 @@
 #include "rhi/vulkan/VkRHIBackend.h"
 
 #include <GLFW/glfw3.h>
+#include <algorithm>
 #include <array>
 #include <vector>
 #include <cstddef>
@@ -234,16 +235,26 @@ int main(int argc, char** argv) {
     const char* kDebugViewModes[] = { "Lit", "Albedo", "Normal", "Depth" };
 
     uint64_t frameCount = 0;
+    double lastTime = glfwGetTime();
+    float rotationAngle = 0.0f;
 
     while (!glfwWindowShouldClose(window)) {
       glfwPollEvents();
+
+      // Clamp dt so a stall (window resize, a debugger break) advances the rotation by a
+      // bounded step instead of snapping to wherever wall-clock time now is.
+      const double currentTime = glfwGetTime();
+      const float dt = static_cast<float>(std::min(currentTime - lastTime, 0.1));
+      lastTime = currentTime;
+      rotationAngle += dt;
 
       renderer.beginFrame();
 
       {
         void* cmdBuf = renderer.getCurrentCommandBuffer();
-        glm::mat4 model = glm::rotate(glm::mat4(1.0f), static_cast<float>(glfwGetTime()),
-                                       glm::vec3(0.3f, 1.0f, 0.0f));
+        glm::mat4 model = glm::mat4(1.0f);
+        model = glm::translate(model, glm::vec3(1.0, 0.5f, 0.0f));
+        model = glm::rotate(model, rotationAngle, glm::vec3(0.3f, 1.0f, 0.0f));
         glm::mat4 mvp = camera.viewProjection() * model;
 
         // initialUsage=COLOR_ATTACHMENT: beginFrame() already transitioned this image there,
@@ -373,6 +384,11 @@ int main(int argc, char** argv) {
     }
 
     rg.dumpJSON("graph.json");
+
+    // Resources below are destroyed directly, not through the render graph's own
+    // frame-in-flight-aware release path - wait for any still-pending command buffer
+    // to finish before tearing them down.
+    backend->waitIdle();
 
     backend->destroySampler(hdrSampler);
     freePerFrameSets(backend, presentSets);
