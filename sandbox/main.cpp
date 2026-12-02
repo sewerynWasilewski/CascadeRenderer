@@ -4,6 +4,7 @@
 #include <GLFW/glfw3.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <vector>
 #include <cstddef>
 #include <cstdio>
@@ -253,6 +254,7 @@ int main(int argc, char** argv) {
 
       renderer.beginFrame();
 
+      float cpuRecordMs = 0.0f;
       {
         void* cmdBuf = renderer.getCurrentCommandBuffer();
         glm::mat4 model = glm::mat4(1.0f);
@@ -359,10 +361,12 @@ int main(int argc, char** argv) {
           }
         );
 
+        const auto recordStart = std::chrono::high_resolution_clock::now();
         rg.compile();
         rg.plan();
         rg.allocate();
         rg.execute(cmdBuf);
+        cpuRecordMs = std::chrono::duration<float, std::milli>(std::chrono::high_resolution_clock::now() - recordStart).count();
         if (frameCount == 0) rg.dumpJSON("graph.json");
       }
 
@@ -376,7 +380,7 @@ int main(int argc, char** argv) {
       ImGui::Separator();
       ImGui::Text("GPU");
       ImGui::Dummy(ImVec2(0.0f, 4.0f));
-      pushGpuHistorySample(gpuHistory, rg.passTimings());
+      pushGpuHistorySample(gpuHistory, rg.passTimings(), cpuRecordMs);
       renderGpuHistoryGraph(gpuHistory);
 
       ImGui::Separator();

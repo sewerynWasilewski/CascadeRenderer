@@ -12,14 +12,16 @@ constexpr u32 kGpuHistoryCapacity = 200;
 struct GpuHistory {
   std::vector<std::string>                            passNames;
   std::vector<std::array<float, kGpuHistoryCapacity>>  passValues;
+  std::array<float, kGpuHistoryCapacity>               cpuValues{}; // CPU time to record this frame's command buffer
   u32   writeIndex     = 0;
   u32   sampleCount    = 0;
   bool  paused         = false;
+  bool  showCpuTime    = true;
   float yAxisMaxMs     = 12.0f;
   u32   visibleSamples = kGpuHistoryCapacity; // X-axis
 };
 
-void pushGpuHistorySample(GpuHistory& history, const std::vector<RGPassTiming>& timings);
+void pushGpuHistorySample(GpuHistory& history, const std::vector<RGPassTiming>& timings, float cpuMs);
 
 // Renders the stacked-bar GPU history graph plus its Y/X zoom sliders, right-hand legend,
 // min/max/ave stats and the Paused checkbox into the current ImGui window.

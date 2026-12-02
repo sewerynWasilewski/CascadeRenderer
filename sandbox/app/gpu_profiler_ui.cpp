@@ -18,16 +18,17 @@ constexpr ImU32 kPalette[] = {
 };
 } // namespace
 
-void pushGpuHistorySample(GpuHistory& history, const std::vector<RGPassTiming>& timings) {
-  if (history.paused || timings.empty()) return;
+void pushGpuHistorySample(GpuHistory& history, const std::vector<RGPassTiming>& timings, float cpuMs) {
+  if (history.paused) return;
 
-  if (history.passNames.empty()) {
+  if (history.passNames.empty() && !timings.empty()) {
     for (const RGPassTiming& t : timings) history.passNames.push_back(t.name);
     history.passValues.resize(history.passNames.size());
   }
 
   for (size_t p = 0; p < timings.size() && p < history.passValues.size(); p++)
     history.passValues[p][history.writeIndex] = timings[p].gpuTimeMs;
+  history.cpuValues[history.writeIndex] = cpuMs;
 
   history.writeIndex  = (history.writeIndex + 1) % kGpuHistoryCapacity;
   history.sampleCount = std::min(history.sampleCount + 1, kGpuHistoryCapacity);
@@ -42,6 +43,8 @@ void renderGpuHistoryGraph(GpuHistory& history) {
   // history.visibleSamples = static_cast<u32>(std::clamp(visibleSamples, static_cast<int>(kXWindowMin), static_cast<int>(kGpuHistoryCapacity)));
 
   ImGui::Checkbox("Paused", &history.paused);
+  ImGui::SameLine();
+  ImGui::Checkbox("Show CPU time", &history.showCpuTime);
 
   const float totalWidth  = ImGui::GetContentRegionAvail().x;
   const float canvasWidth = std::max(totalWidth - kLegendWidth - ImGui::GetStyle().ItemSpacing.x, 40.0f);
@@ -65,8 +68,8 @@ void renderGpuHistoryGraph(GpuHistory& history) {
 
   const u32 n = std::min(history.sampleCount, history.visibleSamples);
   float minTotal = -1.0f, maxTotal = 0.0f, sumTotal = 0.0f;
+  const float barWidth = canvasSize.x / static_cast<float>(history.visibleSamples);
   if (n > 0 && !history.passValues.empty()) {
-    const float barWidth = canvasSize.x / static_cast<float>(history.visibleSamples);
     for (u32 i = 0; i < n; i++) {
       const u32 slot = (history.writeIndex + kGpuHistoryCapacity - n + i) % kGpuHistoryCapacity;
       const float x0 = canvasPos.x + barWidth * static_cast<float>(history.visibleSamples - n + i);
@@ -86,6 +89,17 @@ void renderGpuHistoryGraph(GpuHistory& history) {
       minTotal = (minTotal < 0.0f) ? frameTotal : std::min(minTotal, frameTotal);
     }
   }
+
+  if (history.showCpuTime && n > 0) {
+    ImVec2 prev;
+    for (u32 i = 0; i < n; i++) {
+      const u32 slot = (history.writeIndex + kGpuHistoryCapacity - n + i) % kGpuHistoryCapacity;
+      const float cx = canvasPos.x + barWidth * (static_cast<float>(history.visibleSamples - n + i) + 0.5f);
+      const ImVec2 point(cx, yForMs(history.cpuValues[slot]));
+      if (i > 0) drawList->AddLine(prev, point, IM_COL32(240, 240, 240, 230), 1.5f);
+      prev = point;
+    }
+  }
   ImGui::EndGroup();
 
   ImGui::SameLine();
@@ -99,6 +113,16 @@ void renderGpuHistoryGraph(GpuHistory& history) {
       ImGuiColorEditFlags_NoTooltip, ImVec2(12.0f, 12.0f));
     ImGui::SameLine();
     ImGui::Text("%s: %.3f ms", history.passNames[p].c_str(), lastValue);
+  }
+
+  if (history.showCpuTime) {
+    const float lastCpu = history.sampleCount > 0
+      ? history.cpuValues[(history.writeIndex + kGpuHistoryCapacity - 1) % kGpuHistoryCapacity]
+      : 0.0f;
+    ImGui::ColorButton("##legend_cpu", ImGui::ColorConvertU32ToFloat4(IM_COL32(240, 240, 240, 230)),
+      ImGuiColorEditFlags_NoTooltip, ImVec2(12.0f, 12.0f));
+    ImGui::SameLine();
+    ImGui::Text("CPU: %.3f ms", lastCpu);
   }
   ImGui::Dummy(ImVec2(0.0f, 4.0f));
   if (n > 0) {
