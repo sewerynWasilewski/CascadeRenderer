@@ -180,10 +180,23 @@ int main(int argc, char** argv) {
     RenderGraph& rg = renderer.graph();
     IRHIBackend* backend = renderer.backend();
 
-    const std::array<Vertex, 24> vertices = cubeVertices();
-    const std::array<u32, 36>    indices  = cubeIndices();
-    void* vertexBuffer = uploadBuffer(backend, vertices.data(), sizeof(vertices), RHI_USAGE_VERTEX_BUFFER);
-    void* indexBuffer  = uploadBuffer(backend, indices.data(), sizeof(indices), RHI_USAGE_INDEX_BUFFER);
+    const std::array<Vertex, 24> cubeVerticesData = cubeVertices();
+    const std::array<u32, 36>    cubeIndicesData  = cubeIndices();
+    const bool hasModel = !scene.vertices.empty() && !scene.indices.empty();
+
+    const void* vertexData = hasModel ? static_cast<const void*>(scene.vertices.data())
+                                      : cubeVerticesData.data();
+    const u64  vertexBytes = hasModel ? static_cast<u64>(scene.vertices.size() * sizeof(Vertex))
+                                      : static_cast<u64>(sizeof(cubeVerticesData));
+    const void* indexData  = hasModel ? static_cast<const void*>(scene.indices.data())
+                                      : cubeIndicesData.data();
+    const u64  indexBytes  = hasModel ? static_cast<u64>(scene.indices.size() * sizeof(u32))
+                                      : static_cast<u64>(sizeof(cubeIndicesData));
+    const u32  uploadedIndexCount = hasModel ? static_cast<u32>(scene.indices.size())
+                                             : static_cast<u32>(cubeIndicesData.size());
+
+    void* vertexBuffer = uploadBuffer(backend, vertexData, vertexBytes, RHI_USAGE_VERTEX_BUFFER);
+    void* indexBuffer  = uploadBuffer(backend, indexData, indexBytes, RHI_USAGE_INDEX_BUFFER);
 
     const RHIVertexAttribute cubeAttributes[3] = {
       { 0, offsetof(Vertex, position), RHI_VERTEX_FLOAT3 },
@@ -336,8 +349,10 @@ int main(int argc, char** argv) {
       {
         void* cmdBuf = renderer.getCurrentCommandBuffer();
         glm::mat4 model = glm::mat4(1.0f);
-        model = glm::translate(model, glm::vec3(1.0, 0.5f, 0.0f));
-        model = glm::rotate(model, rotationAngle, glm::vec3(0.3f, 1.0f, 0.0f));
+        if (!hasModel) {
+          model = glm::translate(model, glm::vec3(1.0, 0.5f, 0.0f));
+          model = glm::rotate(model, rotationAngle, glm::vec3(0.3f, 1.0f, 0.0f));
+        }
         glm::mat4 mvp = scene.camera.viewProjection() * model;
 
         // initialUsage=COLOR_ATTACHMENT: beginFrame() already transitioned this image there,
@@ -385,7 +400,7 @@ int main(int argc, char** argv) {
             backend->bindIndexBuffer(cmd, indexBuffer, 0);
             GbufferPC pc{ mvp, model };
             backend->pushConstants(cmd, gbufferPipeline, RHI_SHADER_STAGE_VERTEX, 0, sizeof(pc), &pc);
-            backend->drawIndexed(cmd, static_cast<u32>(indices.size()), 1, 0, 0, 0);
+            backend->drawIndexed(cmd, uploadedIndexCount, 1, 0, 0, 0);
           }
         );
 
