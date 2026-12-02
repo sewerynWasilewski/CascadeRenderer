@@ -560,9 +560,6 @@ int main(int argc, char** argv) {
       ImGui::Combo("View", &debugViewMode, kDebugViewModes, IM_ARRAYSIZE(kDebugViewModes));
 
       ImGui::Separator();
-      drawScenePanel(scene, modelPath);
-
-      ImGui::Separator();
       ImGui::Text("GPU");
       ImGui::Dummy(ImVec2(0.0f, 4.0f));
       pushGpuHistorySample(gpuHistory, rg.passTimings(), cpuRecordMs);
@@ -573,6 +570,11 @@ int main(int argc, char** argv) {
       if (ImGui::Button("Dump graph.json")) requestGraphDump = true;
       renderMemoryGraph(rg);
       ImGui::End();
+
+      ImGui::Begin("Scene Control Panel");
+      drawScenePanel(scene, modelPath);
+      ImGui::End();
+
       renderDebugUI(renderer);
 
       rg.reset();
