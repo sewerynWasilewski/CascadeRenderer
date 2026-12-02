@@ -634,6 +634,24 @@ void RenderGraph::execute(void* cmdBuf) {
   endProfiling(passCount);
 }
 
+std::vector<RGResourceSnapshot> RenderGraph::resourceSnapshot() const {
+  std::vector<RGResourceSnapshot> out;
+  out.reserve(mResources.size());
+
+  for (u32 i = 0; i < static_cast<u32>(mResources.size()); i++) {
+    const RGResourceData& r = mResources[i];
+    if (r.first_pass == RG_INVALID_ID) continue; // culled this frame
+
+    u64 byteSize = r.physical_range.size;
+    if (byteSize == 0 && mGPUHandles[i] != nullptr)
+      byteSize = mBackend->getMemoryRequirements(mGPUHandles[i], r.kind).size;
+
+    out.push_back({ r.name, r.kind, r.type, r.memory_type, r.first_pass, r.last_pass,
+                     r.physical_range.offset, r.physical_range.size, byteSize });
+  }
+  return out;
+}
+
 void RenderGraph::dumpJSON(const char* path) const {
   FILE* f = fopen(path, "w");
   assert(f && "dumpJSON: failed to open file");

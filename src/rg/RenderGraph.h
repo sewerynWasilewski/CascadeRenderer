@@ -20,6 +20,20 @@ struct RGPassTiming {
   float       gpuTimeMs;
 };
 
+// Live snapshot of one resource's placement, for runtime visualization (see dumpJSON()
+// for the on-disk equivalent consumed by scripts/visualize_memory.py).
+struct RGResourceSnapshot {
+  const char*     name;
+  RHIResourceKind kind;
+  RGResourceType  type;
+  RHIMemoryType   memory_type;
+  u32             first_pass;
+  u32             last_pass;
+  u64             offset;    // physical_range.offset - 0 for external/persistent resources
+  u64             size;      // physical_range.size   - 0 for external/persistent resources
+  u64             byte_size; // what the backend actually allocated - set for any live GPU handle
+};
+
 class RenderGraph {
   friend class RGResources;
 public:
@@ -95,6 +109,11 @@ public:
   void setProfilingEnabled(bool enabled) { mProfilingEnabled = enabled; }
   bool profilingEnabled() const { return mProfilingEnabled; }
   const std::vector<RGPassTiming>& passTimings() const { return mPassTimings; }
+
+  // Live counterpart to dumpJSON()'s "resources" array - for an in-app memory layout
+  // visualization instead of the offline scripts/visualize_memory.py.
+  std::vector<RGResourceSnapshot> resourceSnapshot() const;
+  u64 memoryPoolSize(u32 memType) const { return mMemoryPools[memType].size; }
 
 private:
   // Per-frame

@@ -17,6 +17,7 @@
 
 #include "app/debug_ui.h"
 #include "app/gpu_profiler_ui.h"
+#include "app/memory_graph_ui.h"
 #include <imgui.h>
 
 namespace {
@@ -363,7 +364,6 @@ int main(int argc, char** argv) {
         rg.allocate();
         rg.execute(cmdBuf);
         if (frameCount == 0) rg.dumpJSON("graph.json");
-        rg.reset();
       }
 
       beginDebugUIFrame();
@@ -379,8 +379,14 @@ int main(int argc, char** argv) {
       pushGpuHistorySample(gpuHistory, rg.passTimings());
       renderGpuHistoryGraph(gpuHistory);
 
+      ImGui::Separator();
+      ImGui::Text("Memory");
+      renderMemoryGraph(rg);
+
       ImGui::End();
       renderDebugUI(renderer);
+
+      rg.reset();
 
       renderer.endFrame();
     }
