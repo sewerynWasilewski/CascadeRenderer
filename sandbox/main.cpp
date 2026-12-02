@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <string>
+#include <utility>
 
 #include <glm/gtc/matrix_transform.hpp>
 
@@ -194,23 +196,39 @@ int main(int argc, char** argv) {
 
     const std::array<Vertex, 24> cubeVerticesData = cubeVertices();
     const std::array<u32, 36>    cubeIndicesData  = cubeIndices();
-    const bool hasModel = !scene.vertices.empty() && !scene.indices.empty();
 
-    const void* vertexData = hasModel ? static_cast<const void*>(scene.vertices.data())
-                                      : cubeVerticesData.data();
-    const u64  vertexBytes = hasModel ? static_cast<u64>(scene.vertices.size() * sizeof(Vertex))
-                                      : static_cast<u64>(sizeof(cubeVerticesData));
-    const void* indexData  = hasModel ? static_cast<const void*>(scene.indices.data())
-                                      : cubeIndicesData.data();
-    const u64  indexBytes  = hasModel ? static_cast<u64>(scene.indices.size() * sizeof(u32))
+    bool hasModel = false;
+    u32  uploadedIndexCount = 0;
+    void* vertexBuffer = nullptr;
+    void* indexBuffer  = nullptr;
+
+    // Re-uploads the GPU buffers for the current scene (or the default cube). Called at
+    // init and after endFrame() on a UI request, so the GPU is idle before old buffers die.
+    auto uploadSceneGeometry = [&](bool useScene) {
+      const void* vertexData = useScene ? static_cast<const void*>(scene.vertices.data())
+                                        : cubeVerticesData.data();
+      const u64 vertexBytes = useScene ? static_cast<u64>(scene.vertices.size() * sizeof(Vertex))
+                                       : static_cast<u64>(sizeof(cubeVerticesData));
+      const void* indexData = useScene ? static_cast<const void*>(scene.indices.data())
+                                       : cubeIndicesData.data();
+      const u64 indexBytes = useScene ? static_cast<u64>(scene.indices.size() * sizeof(u32))
                                       : static_cast<u64>(sizeof(cubeIndicesData));
-    const u32  uploadedIndexCount = hasModel ? static_cast<u32>(scene.indices.size())
-                                             : static_cast<u32>(cubeIndicesData.size());
+      const u32 indexCount = useScene ? static_cast<u32>(scene.indices.size())
+                                      : static_cast<u32>(cubeIndicesData.size());
 
-    if (hasModel) frameCamera(scene);
+      backend->waitIdle();
+      if (vertexBuffer) backend->destroyBuffer(vertexBuffer);
+      if (indexBuffer)  backend->destroyBuffer(indexBuffer);
 
-    void* vertexBuffer = uploadBuffer(backend, vertexData, vertexBytes, RHI_USAGE_VERTEX_BUFFER);
-    void* indexBuffer  = uploadBuffer(backend, indexData, indexBytes, RHI_USAGE_INDEX_BUFFER);
+      vertexBuffer = uploadBuffer(backend, vertexData, vertexBytes, RHI_USAGE_VERTEX_BUFFER);
+      indexBuffer  = uploadBuffer(backend, indexData, indexBytes, RHI_USAGE_INDEX_BUFFER);
+      uploadedIndexCount = indexCount;
+      hasModel = useScene;
+    };
+
+    const bool initialHasModel = !scene.vertices.empty() && !scene.indices.empty();
+    uploadSceneGeometry(initialHasModel);
+    if (initialHasModel) frameCamera(scene);
 
     const RHIVertexAttribute cubeAttributes[3] = {
       { 0, offsetof(Vertex, position), RHI_VERTEX_FLOAT3 },
@@ -338,6 +356,13 @@ int main(int argc, char** argv) {
     const char* kDebugViewModes[] = { "Lit", "Albedo", "Normal", "Depth", "BloomBright", "BloomBlur" };
     GpuHistory gpuHistory;
     bool requestGraphDump = false;
+
+    std::string currentModelPath = modelPath ? modelPath : "";
+    char        modelPathInput[512] = {};
+    std::snprintf(modelPathInput, sizeof(modelPathInput), "%s", currentModelPath.c_str());
+    std::string loadError;
+    bool loadRequested = false;
+    bool cubeRequested = false;
 
     uint64_t frameCount = 0;
     double lastTime = glfwGetTime();
@@ -572,7 +597,14 @@ int main(int argc, char** argv) {
       ImGui::End();
 
       ImGui::Begin("Scene Control Panel");
-      drawScenePanel(scene, modelPath);
+      ImGui::InputText("OBJ path", modelPathInput, sizeof(modelPathInput));
+      if (ImGui::Button("Load model")) loadRequested = true;
+      ImGui::SameLine();
+      if (ImGui::Button("Default cube")) cubeRequested = true;
+      if (!loadError.empty())
+        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%s", loadError.c_str());
+      ImGui::Separator();
+      drawScenePanel(scene, currentModelPath.c_str());
       ImGui::End();
 
       renderDebugUI(renderer);
@@ -580,6 +612,44 @@ int main(int argc, char** argv) {
       rg.reset();
 
       renderer.endFrame();
+
+      // Buffer swaps happen after submission so the GPU is no longer reading the old ones.
+      if (loadRequested || cubeRequested) {
+        if (cubeRequested) {
+          const float aspect = scene.camera.aspect();
+          const float fov    = scene.camera.fovY();
+          const float nearP  = scene.camera.nearPlane();
+          const float farP   = scene.camera.farPlane();
+
+          scene = Scene{};
+          scene.camera.setAspect(aspect);
+          scene.camera.setPerspective(fov, nearP, farP);
+          scene.camera.setPosition({0.0f, 0.0f, 3.0f});
+          scene.camera.setRotation(-90.0f, 0.0f);
+
+          currentModelPath.clear();
+          loadError.clear();
+          uploadSceneGeometry(false);
+        } else {
+          Scene loaded;
+          const ModelLoadResult r = loadOBJ(modelPathInput, loaded);
+          if (!r.ok) {
+            loadError = r.error;
+          } else {
+            loaded.camera.setAspect(scene.camera.aspect());
+            loaded.camera.setPerspective(scene.camera.fovY(), scene.camera.nearPlane(), scene.camera.farPlane());
+            frameCamera(loaded);
+
+            scene = std::move(loaded);
+            currentModelPath = modelPathInput;
+            loadError.clear();
+            uploadSceneGeometry(true);
+            printSceneStats(currentModelPath.c_str(), scene);
+          }
+        }
+        loadRequested = false;
+        cubeRequested = false;
+      }
     }
 
     rg.dumpJSON("graph.json");
@@ -613,8 +683,8 @@ int main(int argc, char** argv) {
 
     backend->destroyPipeline(gbufferPipeline);
 
-    backend->destroyBuffer(vertexBuffer);
-    backend->destroyBuffer(indexBuffer);
+    if (vertexBuffer) backend->destroyBuffer(vertexBuffer);
+    if (indexBuffer)  backend->destroyBuffer(indexBuffer);
 
     shutdownDebugUI();
     }
