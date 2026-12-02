@@ -7,7 +7,8 @@ layout(set = 0, binding = 0) uniform sampler2D sourceColor;
 
 layout(push_constant) uniform PushConstants {
   float exposure;
-  int debugMode; // 0 = lit (tonemap), 1 = albedo, 2 = normal, 3 = depth
+  int debugMode; // 0 = lit, 1 = albedo, 2 = normal, 3 = depth, 4/5 = bloom bright/blur (all
+                 // tonemapped below, same as lit - HDR values just like the final composite)
 } pc;
 
 void main() {

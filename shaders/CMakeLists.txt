@@ -9,6 +9,9 @@ set(SHADER_SOURCES
     fullscreen.vert
     lighting.frag
     present.frag
+    bloom_extract.frag
+    bloom_blur.frag
+    composite.frag
     basic.vert
     basic.frag
 )
