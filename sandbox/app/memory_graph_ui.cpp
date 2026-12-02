@@ -3,7 +3,7 @@
 #include <imgui.h>
 #include <algorithm>
 #include <cstdio>
-#include <map>
+#include <set>
 #include <vector>
 
 namespace {
@@ -44,12 +44,26 @@ void renderMemoryGraph(const RenderGraph& rg) {
   ImGui::SameLine();
   ImGui::Text("external");
 
-  // A transient resource is drawn red if some OTHER transient resource occupies the exact
-  // same (memory_type, offset, size) - i.e. the two alias the same physical bytes at
-  // different, non-overlapping points in the frame (see plan()'s free-list simulation).
-  std::map<std::tuple<u32, u64, u64>, int> rangeCounts;
-  for (const RGResourceSnapshot& r : resources)
-    if (r.type == RG_RESOURCE_TRANSIENT) rangeCounts[{r.memory_type, r.offset, r.size}]++;
+  // A transient resource is drawn red if its [offset, offset+size) range truly overlaps
+  // another transient resource's - i.e. the two alias the same physical bytes at different,
+  // non-overlapping points in the frame (see plan()'s free-list simulation and allocate()'s
+  // own aliasing-barrier generation, which uses this same overlap test - not an exact
+  // offset+size match, since a smaller resource can land anywhere inside a larger one's
+  // freed range, not just at the identical range).
+  std::set<const RGResourceSnapshot*> aliasedSet;
+  for (size_t i = 0; i < resources.size(); i++) {
+    if (resources[i].type != RG_RESOURCE_TRANSIENT) continue;
+    for (size_t j = i + 1; j < resources.size(); j++) {
+      if (resources[j].type != RG_RESOURCE_TRANSIENT) continue;
+      if (resources[i].memory_type != resources[j].memory_type) continue;
+      const u64 aStart = resources[i].offset, aEnd = aStart + resources[i].size;
+      const u64 bStart = resources[j].offset, bEnd = bStart + resources[j].size;
+      if (aStart < bEnd && bStart < aEnd) {
+        aliasedSet.insert(&resources[i]);
+        aliasedSet.insert(&resources[j]);
+      }
+    }
+  }
 
   for (u32 memType = 0; memType <= MAX_RHI_MEMORY_TYPE_INDEX; memType++) {
     std::vector<const RGResourceSnapshot*> pool, ext;
@@ -115,7 +129,7 @@ void renderMemoryGraph(const RenderGraph& rg) {
       const float y1 = yForByte(r->offset + r->size);
       const ImVec2 rMin(xForPass(r->first_pass), std::min(y0, y1));
       const ImVec2 rMax(xForPass(r->last_pass + 1), std::max(y0, y1));
-      const bool aliased = rangeCounts[{r->memory_type, r->offset, r->size}] > 1;
+      const bool aliased = aliasedSet.count(r) > 0;
       dl->AddRectFilled(rMin, rMax, aliased ? kAliasedColor : kNonAliasedColor);
       dl->AddRect(rMin, rMax, IM_COL32(26, 26, 26, 255));
       if (ImGui::IsMouseHoveringRect(rMin, rMax)) {
