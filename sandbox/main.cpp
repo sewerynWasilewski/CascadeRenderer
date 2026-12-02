@@ -398,9 +398,18 @@ int main(int argc, char** argv) {
             backend->bindPipeline(cmd, gbufferPipeline);
             backend->bindVertexBuffer(cmd, vertexBuffer, 0);
             backend->bindIndexBuffer(cmd, indexBuffer, 0);
-            GbufferPC pc{ mvp, model };
-            backend->pushConstants(cmd, gbufferPipeline, RHI_SHADER_STAGE_VERTEX, 0, sizeof(pc), &pc);
-            backend->drawIndexed(cmd, uploadedIndexCount, 1, 0, 0, 0);
+
+            if (hasModel) {
+              for (const MeshDraw& draw : buildMeshDraws(scene)) {
+                GbufferPC pc{ draw.mvp, draw.model };
+                backend->pushConstants(cmd, gbufferPipeline, RHI_SHADER_STAGE_VERTEX, 0, sizeof(pc), &pc);
+                backend->drawIndexed(cmd, draw.indexCount, 1, draw.firstIndex, 0, 0);
+              }
+            } else {
+              GbufferPC pc{ mvp, model };
+              backend->pushConstants(cmd, gbufferPipeline, RHI_SHADER_STAGE_VERTEX, 0, sizeof(pc), &pc);
+              backend->drawIndexed(cmd, uploadedIndexCount, 1, 0, 0, 0);
+            }
           }
         );
 
