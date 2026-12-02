@@ -4,6 +4,8 @@
 
 #include <glm/glm.hpp>
 
+#include "core/types.h"
+
 struct GbufferPC {
   glm::mat4 mvp;
   glm::mat4 model;
@@ -19,6 +21,7 @@ struct LightingPC {
 
 struct PresentPC {
   float exposure;
+  i32   debugMode; // 0 = lit, 1 = albedo, 2 = normal, 3 = depth, 4/5 = bloom bright/blur
 };
 
 static_assert(sizeof(glm::mat4) == 64, "glm::mat4 must be 16 tightly packed floats");
@@ -38,4 +41,6 @@ static_assert(offsetof(LightingPC, cameraPosition) == 96);
 static_assert(offsetof(LightingPC, ambient) == 112);
 
 static_assert(std::is_standard_layout_v<PresentPC>);
-static_assert(sizeof(PresentPC) == 4);
+static_assert(sizeof(PresentPC) == 8);
+static_assert(offsetof(PresentPC, exposure) == 0);
+static_assert(offsetof(PresentPC, debugMode) == 4);

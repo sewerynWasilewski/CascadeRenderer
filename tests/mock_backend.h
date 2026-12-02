@@ -13,7 +13,7 @@ struct MockBackend : IRHIBackend {
   void           unmap(RHIMemoryBlock)                             override {}
   void           bindMemory(void*, RHIResourceKind, RHIMemoryBlock, u64) override {}
   void           emitBarrier(const RHIBarrierInfo&, void*)         override {}
-  void           beginPass(void*, RHIPassType, void*)              override {}
+  void           beginPass(void*, RHIPassType, void* const*, u32, void*) override {}
   void           endPass(void*)                                    override {}
   void*          createPipeline(const RHIPipelineDesc&)            override { return reinterpret_cast<void*>(0xDEAD); }
   void           destroyPipeline(void*)                            override {}
@@ -22,12 +22,30 @@ struct MockBackend : IRHIBackend {
   void           bindIndexBuffer(void*, void*, u64)                 override {}
   void           pushConstants(void*, void*, u32, u32, u32, const void*) override {}
   void           drawIndexed(void*, u32, u32, u32, i32, u32)        override {}
+  void           draw(void*, u32, u32, u32, u32)                    override {}
+  void*          createSampler(const RHISamplerDesc&)              override { return reinterpret_cast<void*>(0xDEAD); }
+  void           destroySampler(void*)                             override {}
   void           createSwapChain(void*, u32, u32)                   override {}
   void           beginFrame()                                      override {}
   void           endFrame()                                        override {}
+  void           waitIdle()                                        override {}
   void*          getCurrentCommandBuffer()                    const override { return nullptr; }
+  u32            getCurrentFrameIndex()                       const override { return 0; }
+  u32            getMaxFramesInFlight()                       const override { return 1; }
   void*          getCurrentSwapchainTarget()                  const override { return nullptr; }
   void*          getCurrentSwapchainImage()                   const override { return nullptr; }
   void           getSwapchainExtent(u32& w, u32& h)           const override { w = 0; h = 0; }
   const void*    getNativeHandles()                           const override { return nullptr; }
+  void*          createDescriptorSetLayout(const RHIDescriptorBinding*, u32) override { return reinterpret_cast<void*>(0xDEAD); }
+  void           destroyDescriptorSetLayout(void*)                             override {}
+  void*          allocateDescriptorSet(void*)                                override { return reinterpret_cast<void*>(0xDEAD); }
+  void           freeDescriptorSet(void*)                                    override {}
+  void           updateDescriptorSet(void*, const RHIDescriptorWrite*, u32)  override {}
+  void           bindDescriptorSet(void*, void*, u32, void*)                 override {}
+  void*          createTimestampQueryPool(u32)                              override { return reinterpret_cast<void*>(0xDEAD); }
+  void           destroyQueryPool(void*)                                    override {}
+  void           resetQueryPool(void*, void*, u32, u32)                     override {}
+  void           writeTimestamp(void*, void*, u32, bool)                    override {}
+  bool           getTimestampResults(void*, u32, u32, u64*)                 override { return false; }
+  double         getTimestampPeriodNs()                                const override { return 1.0; }
 };

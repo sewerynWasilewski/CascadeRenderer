@@ -3,20 +3,32 @@
 layout(location = 0) in vec2 inUv;
 layout(location = 0) out vec4 outColor;
 
-layout(set = 0, binding = 0) uniform sampler2D hdrColor;
+layout(set = 0, binding = 0) uniform sampler2D sourceColor;
 
 layout(push_constant) uniform PushConstants {
   float exposure;
+  int debugMode; // 0 = lit, 1 = albedo, 2 = normal, 3 = depth, 4/5 = bloom bright/blur (all
+                 // tonemapped below, same as lit - HDR values just like the final composite)
 } pc;
 
-vec3 linearToSrgb(vec3 c) {
-  return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
-}
-
 void main() {
-  vec3 hdr = texture(hdrColor, inUv).rgb;
+  if (pc.debugMode == 1) {
+    outColor = vec4(texture(sourceColor, inUv).rgb, 1.0);
+    return;
+  }
+  if (pc.debugMode == 2) {
+    vec3 n = normalize(texture(sourceColor, inUv).rgb);
+    outColor = vec4(n * 0.5 + 0.5, 1.0);
+    return;
+  }
+  if (pc.debugMode == 3) {
+    outColor = vec4(vec3(texture(sourceColor, inUv).r), 1.0);
+    return;
+  }
+
+  vec3 hdr = texture(sourceColor, inUv).rgb;
   vec3 mapped = hdr * pc.exposure;
   mapped = mapped / (mapped + vec3(1.0));
 
-  outColor = vec4(linearToSrgb(mapped), 1.0);
+  outColor = vec4(mapped, 1.0);
 }

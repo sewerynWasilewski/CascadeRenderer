@@ -2,7 +2,10 @@
 #include "rhi/vulkan/VkRHIBackend.h"
 
 #include <GLFW/glfw3.h>
+#include <algorithm>
 #include <array>
+#include <chrono>
+#include <vector>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -11,9 +14,12 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 #include "rg/RenderGraph.h"
+#include "renderer/frame_constants.h"
 #include "renderer/model_loader.h"
 
 #include "app/debug_ui.h"
+#include "app/gpu_profiler_ui.h"
+#include "app/memory_graph_ui.h"
 #include <imgui.h>
 
 namespace {
@@ -115,6 +121,17 @@ void* uploadBuffer(IRHIBackend* backend, const void* data, u64 size, u32 usage) 
   return buffer;
 }
 
+// One descriptor set per frame-in-flight slot - see lightingSets/presentSets below.
+std::vector<void*> allocatePerFrameSets(IRHIBackend* backend, void* layout, u32 count) {
+  std::vector<void*> sets(count);
+  for (void*& set : sets) set = backend->allocateDescriptorSet(layout);
+  return sets;
+}
+
+void freePerFrameSets(IRHIBackend* backend, const std::vector<void*>& sets) {
+  for (void* set : sets) backend->freeDescriptorSet(set);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -173,21 +190,131 @@ int main(int argc, char** argv) {
       { 1, offsetof(Vertex, normal),   RHI_VERTEX_FLOAT3 },
       { 2, offsetof(Vertex, uv),       RHI_VERTEX_FLOAT2 },
     };
-    void* cubePipeline = backend->createPipeline(RHIPipelineDesc{
-      SHADER_DIR "/basic.vert.spv",
-      SHADER_DIR "/basic.frag.spv",
-      RHI_FORMAT_BGRA8_SRGB, // matches chooseSwapSurfaceFormat()'s preferred format - TODO:
-                             // query the real swapchain format instead of assuming it
-      RHI_FORMAT_UNDEFINED,   // no depth attachment - cube is convex, backface cull is enough
-      sizeof(glm::mat4),
-      cubeAttributes,
-      3,
-      sizeof(Vertex),
+
+    // GBuffer pass: writes albedo + normal (MRT) + depth
+    RHIPipelineDesc gbufferPipelineDesc{};
+    gbufferPipelineDesc.vertexShaderPath      = SHADER_DIR "/gbuffer.vert.spv";
+    gbufferPipelineDesc.fragmentShaderPath    = SHADER_DIR "/gbuffer.frag.spv";
+    gbufferPipelineDesc.colorFormats[0]       = RHI_FORMAT_RGBA8_UNORM;  // albedo
+    gbufferPipelineDesc.colorFormats[1]       = RHI_FORMAT_RGBA16_FLOAT; // normal - needs negative components, UNORM would clamp them
+    gbufferPipelineDesc.colorAttachmentCount  = 2;
+    gbufferPipelineDesc.depthFormat           = RHI_FORMAT_D32_FLOAT;
+    gbufferPipelineDesc.pushConstantSize      = sizeof(GbufferPC);
+    gbufferPipelineDesc.vertexAttributes      = cubeAttributes;
+    gbufferPipelineDesc.vertexAttributeCount  = 3;
+    gbufferPipelineDesc.vertexStride          = sizeof(Vertex);
+    void* gbufferPipeline = backend->createPipeline(gbufferPipelineDesc);
+
+    // Lighting pass: fullscreen triangle, samples the GBuffer, writes HDR color
+    RHIDescriptorBinding lightingBindings[3] = {
+      { 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, 1, RHI_SHADER_STAGE_FRAGMENT }, // albedo
+      { 1, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, 1, RHI_SHADER_STAGE_FRAGMENT }, // normal
+      { 2, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, 1, RHI_SHADER_STAGE_FRAGMENT }, // depth
+    };
+    void* lightingSetLayout = backend->createDescriptorSetLayout(lightingBindings, 3);
+
+    RHIPipelineDesc lightingPipelineDesc{};
+    lightingPipelineDesc.vertexShaderPath     = SHADER_DIR "/fullscreen.vert.spv";
+    lightingPipelineDesc.fragmentShaderPath   = SHADER_DIR "/lighting.frag.spv";
+    lightingPipelineDesc.colorFormats[0]      = RHI_FORMAT_RGBA16_FLOAT;
+    lightingPipelineDesc.colorAttachmentCount = 1;
+    lightingPipelineDesc.pushConstantSize     = sizeof(LightingPC);
+    lightingPipelineDesc.pushConstantStages   = RHI_SHADER_STAGE_FRAGMENT;
+    lightingPipelineDesc.descriptorSetLayout  = lightingSetLayout;
+    lightingPipelineDesc.cullMode             = RHI_CULL_NONE;
+    void* lightingPipeline = backend->createPipeline(lightingPipelineDesc);
+
+    // One descriptor set per frame-in-flight slot - updating a single shared set would
+    // race the other slot's still-pending GPU work (no vkQueueWaitIdle() anymore).
+    const u32 framesInFlight = backend->getMaxFramesInFlight();
+    std::vector<void*> lightingSets = allocatePerFrameSets(backend, lightingSetLayout, framesInFlight);
+
+    // Point sampling for the GBuffer reads - bilinear would blend unrelated normals/depths at edges.
+    void* gbufferSampler = backend->createSampler(RHISamplerDesc{
+      RHI_FILTER_NEAREST, RHI_FILTER_NEAREST, RHI_FILTER_NEAREST, RHI_ADDRESS_CLAMP_TO_EDGE, 1.0f
     });
 
+    // Present pass: fullscreen triangle, tonemaps HDR color onto the backbuffer
+    RHIDescriptorBinding presentBindings[1] = {
+      { 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, 1, RHI_SHADER_STAGE_FRAGMENT },
+    };
+    void* presentSetLayout = backend->createDescriptorSetLayout(presentBindings, 1);
+
+    RHIPipelineDesc presentPipelineDesc{};
+    presentPipelineDesc.vertexShaderPath     = SHADER_DIR "/fullscreen.vert.spv";
+    presentPipelineDesc.fragmentShaderPath   = SHADER_DIR "/present.frag.spv";
+    presentPipelineDesc.colorFormats[0]      = RHI_FORMAT_BGRA8_SRGB; // matches chooseSwapSurfaceFormat()'s preferred format
+    presentPipelineDesc.colorAttachmentCount = 1;
+    presentPipelineDesc.pushConstantSize     = sizeof(PresentPC);
+    presentPipelineDesc.pushConstantStages   = RHI_SHADER_STAGE_FRAGMENT;
+    presentPipelineDesc.descriptorSetLayout  = presentSetLayout;
+    presentPipelineDesc.cullMode             = RHI_CULL_NONE;
+    void* presentPipeline = backend->createPipeline(presentPipelineDesc);
+
+    std::vector<void*> presentSets = allocatePerFrameSets(backend, presentSetLayout, framesInFlight);
+
+    void* hdrSampler = backend->createSampler(RHISamplerDesc{
+      RHI_FILTER_LINEAR, RHI_FILTER_LINEAR, RHI_FILTER_LINEAR, RHI_ADDRESS_CLAMP_TO_EDGE, 1.0f
+    });
+
+    // Bloom: BloomExtract (hdrColor -> half-res bright-pass) -> BloomBlur (box blur) ->
+    // Composite (hdrColor + blurred bloom -> hdrFinal, what Present's Lit mode reads). Only
+    // reachable when something downstream reads hdrFinal, same as Lighting/hdrColor today -
+    // so these are naturally skipped (not run, no GPU cost) in the raw G-buffer debug views.
+    RHIDescriptorBinding bloomExtractBindings[1] = {
+      { 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, 1, RHI_SHADER_STAGE_FRAGMENT },
+    };
+    void* bloomExtractSetLayout = backend->createDescriptorSetLayout(bloomExtractBindings, 1);
+    RHIPipelineDesc bloomExtractPipelineDesc{};
+    bloomExtractPipelineDesc.vertexShaderPath     = SHADER_DIR "/fullscreen.vert.spv";
+    bloomExtractPipelineDesc.fragmentShaderPath   = SHADER_DIR "/bloom_extract.frag.spv";
+    bloomExtractPipelineDesc.colorFormats[0]      = RHI_FORMAT_RGBA16_FLOAT;
+    bloomExtractPipelineDesc.colorAttachmentCount = 1;
+    bloomExtractPipelineDesc.descriptorSetLayout  = bloomExtractSetLayout;
+    bloomExtractPipelineDesc.cullMode             = RHI_CULL_NONE;
+    void* bloomExtractPipeline = backend->createPipeline(bloomExtractPipelineDesc);
+    std::vector<void*> bloomExtractSets = allocatePerFrameSets(backend, bloomExtractSetLayout, framesInFlight);
+
+    RHIDescriptorBinding bloomBlurBindings[1] = {
+      { 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, 1, RHI_SHADER_STAGE_FRAGMENT },
+    };
+    void* bloomBlurSetLayout = backend->createDescriptorSetLayout(bloomBlurBindings, 1);
+    RHIPipelineDesc bloomBlurPipelineDesc{};
+    bloomBlurPipelineDesc.vertexShaderPath     = SHADER_DIR "/fullscreen.vert.spv";
+    bloomBlurPipelineDesc.fragmentShaderPath   = SHADER_DIR "/bloom_blur.frag.spv";
+    bloomBlurPipelineDesc.colorFormats[0]      = RHI_FORMAT_RGBA16_FLOAT;
+    bloomBlurPipelineDesc.colorAttachmentCount = 1;
+    bloomBlurPipelineDesc.descriptorSetLayout  = bloomBlurSetLayout;
+    bloomBlurPipelineDesc.cullMode             = RHI_CULL_NONE;
+    void* bloomBlurPipeline = backend->createPipeline(bloomBlurPipelineDesc);
+    std::vector<void*> bloomBlurSets = allocatePerFrameSets(backend, bloomBlurSetLayout, framesInFlight);
+
+    RHIDescriptorBinding compositeBindings[2] = {
+      { 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, 1, RHI_SHADER_STAGE_FRAGMENT }, // hdrColor
+      { 1, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, 1, RHI_SHADER_STAGE_FRAGMENT }, // bloom
+    };
+    void* compositeSetLayout = backend->createDescriptorSetLayout(compositeBindings, 2);
+    RHIPipelineDesc compositePipelineDesc{};
+    compositePipelineDesc.vertexShaderPath     = SHADER_DIR "/fullscreen.vert.spv";
+    compositePipelineDesc.fragmentShaderPath   = SHADER_DIR "/composite.frag.spv";
+    compositePipelineDesc.colorFormats[0]      = RHI_FORMAT_RGBA16_FLOAT;
+    compositePipelineDesc.colorAttachmentCount = 1;
+    compositePipelineDesc.descriptorSetLayout  = compositeSetLayout;
+    compositePipelineDesc.cullMode             = RHI_CULL_NONE;
+    void* compositePipeline = backend->createPipeline(compositePipelineDesc);
+    std::vector<void*> compositeSets = allocatePerFrameSets(backend, compositeSetLayout, framesInFlight);
+
     initDebugUI(renderer, window);
+    rg.setProfilingEnabled(true);
+
+    int debugViewMode = 0; // 0 = lit, 1 = albedo, 2 = normal, 3 = depth
+    const char* kDebugViewModes[] = { "Lit", "Albedo", "Normal", "Depth", "BloomBright", "BloomBlur" };
+    GpuHistory gpuHistory;
+    bool requestGraphDump = false;
 
     uint64_t frameCount = 0;
+    double lastTime = glfwGetTime();
+    float rotationAngle = 0.0f;
 
     while (!glfwWindowShouldClose(window)) {
       glfwPollEvents();
@@ -196,53 +323,256 @@ int main(int argc, char** argv) {
       if (fbWidth > 0 && fbHeight > 0)
         scene.camera.setAspect(static_cast<float>(fbWidth) / static_cast<float>(fbHeight));
 
+      // Clamp dt so a stall (window resize, a debugger break) advances the rotation by a
+      // bounded step instead of snapping to wherever wall-clock time now is.
+      const double currentTime = glfwGetTime();
+      const float dt = static_cast<float>(std::min(currentTime - lastTime, 0.1));
+      lastTime = currentTime;
+      rotationAngle += dt;
+
       renderer.beginFrame();
 
+      float cpuRecordMs = 0.0f;
       {
         void* cmdBuf = renderer.getCurrentCommandBuffer();
-        glm::mat4 model = glm::rotate(glm::mat4(1.0f), static_cast<float>(glfwGetTime()),
-                                       glm::vec3(0.3f, 1.0f, 0.0f));
+        glm::mat4 model = glm::mat4(1.0f);
+        model = glm::translate(model, glm::vec3(1.0, 0.5f, 0.0f));
+        model = glm::rotate(model, rotationAngle, glm::vec3(0.3f, 1.0f, 0.0f));
         glm::mat4 mvp = scene.camera.viewProjection() * model;
 
         // initialUsage=COLOR_ATTACHMENT: beginFrame() already transitioned this image there,
-        // so RenderGraph's own entry barrier for "Draw"'s write below becomes a no-op.
+        // so RenderGraph's own entry barrier for "Present"'s write below becomes a no-op.
         RGResourceHandle backbuffer = rg.importImage("backbuffer", RHI_MEMORY_GPU_ONLY,
           RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1, RHI_FORMAT_BGRA8_SRGB},
           backend->getCurrentSwapchainImage(), RHI_USAGE_COLOR_ATTACHMENT);
 
-        rg.addPass("Draw", RG_PASS_RASTER,
-          [&](RenderGraph::PassBuilder& b) { backbuffer = b.write(backbuffer, RHI_USAGE_COLOR_ATTACHMENT); },
+        RGResourceHandle gAlbedo = rg.createImage("gAlbedo", RHI_MEMORY_GPU_ONLY,
+          RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1,
+                         RHI_FORMAT_RGBA8_UNORM, RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+        RGResourceHandle gNormal = rg.createImage("gNormal", RHI_MEMORY_GPU_ONLY,
+          RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1,
+                         RHI_FORMAT_RGBA16_FLOAT, RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+        RGResourceHandle gDepth = rg.createImage("gDepth", RHI_MEMORY_GPU_ONLY,
+          RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1,
+                         RHI_FORMAT_D32_FLOAT, RHI_USAGE_DEPTH_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+        RGResourceHandle hdrColor = rg.createImage("hdrColor", RHI_MEMORY_GPU_ONLY,
+          RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1,
+                         RHI_FORMAT_RGBA16_FLOAT, RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+
+        // Bloom scratch targets - half-res, so (once gAlbedo/gNormal/gDepth free up after
+        // Lighting) small enough to alias into that same freed memory window.
+        const u32 halfWidth  = std::max<u32>(static_cast<u32>(fbWidth)  / 2, 1);
+        const u32 halfHeight = std::max<u32>(static_cast<u32>(fbHeight) / 2, 1);
+        RGResourceHandle bloomBright = rg.createImage("bloomBright", RHI_MEMORY_GPU_ONLY,
+          RHITextureDesc{halfWidth, halfHeight, 1, 1, 1,
+                         RHI_FORMAT_RGBA16_FLOAT, RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+        RGResourceHandle bloomBlur = rg.createImage("bloomBlur", RHI_MEMORY_GPU_ONLY,
+          RHITextureDesc{halfWidth, halfHeight, 1, 1, 1,
+                         RHI_FORMAT_RGBA16_FLOAT, RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+        RGResourceHandle hdrFinal = rg.createImage("hdrFinal", RHI_MEMORY_GPU_ONLY,
+          RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1,
+                         RHI_FORMAT_RGBA16_FLOAT, RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+
+        rg.addPass("GBuffer", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+          [&](RenderGraph::PassBuilder& b) {
+            gAlbedo = b.write(gAlbedo, RHI_USAGE_COLOR_ATTACHMENT);
+            gNormal = b.write(gNormal, RHI_USAGE_COLOR_ATTACHMENT);
+            gDepth  = b.write(gDepth,  RHI_USAGE_DEPTH_ATTACHMENT);
+          },
           [&](RGResources&, void* cmd) {
-            backend->bindPipeline(cmd, cubePipeline);
+            backend->bindPipeline(cmd, gbufferPipeline);
             backend->bindVertexBuffer(cmd, vertexBuffer, 0);
             backend->bindIndexBuffer(cmd, indexBuffer, 0);
-            backend->pushConstants(cmd, cubePipeline, RHI_SHADER_STAGE_VERTEX, 0, sizeof(mvp), &mvp);
+            GbufferPC pc{ mvp, model };
+            backend->pushConstants(cmd, gbufferPipeline, RHI_SHADER_STAGE_VERTEX, 0, sizeof(pc), &pc);
             backend->drawIndexed(cmd, static_cast<u32>(indices.size()), 1, 0, 0, 0);
           }
         );
 
+        rg.addPass("Lighting", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+          [&](RenderGraph::PassBuilder& b) {
+            gAlbedo   = b.read(gAlbedo,  RHI_USAGE_SAMPLED_TEXTURE);
+            gNormal   = b.read(gNormal,  RHI_USAGE_SAMPLED_TEXTURE);
+            gDepth    = b.read(gDepth,   RHI_USAGE_SAMPLED_TEXTURE);
+            hdrColor  = b.write(hdrColor, RHI_USAGE_COLOR_ATTACHMENT);
+          },
+          [&](RGResources& res, void* cmd) {
+            void* lightingSet = lightingSets[backend->getCurrentFrameIndex()];
+            RHIDescriptorWrite writes[3] = {
+              { 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gAlbedo), gbufferSampler, nullptr, 0, 0 },
+              { 1, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gNormal), gbufferSampler, nullptr, 0, 0 },
+              { 2, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gDepth),  gbufferSampler, nullptr, 0, 0 },
+            };
+            backend->updateDescriptorSet(lightingSet, writes, 3);
+
+            backend->bindPipeline(cmd, lightingPipeline);
+            backend->bindDescriptorSet(cmd, lightingPipeline, 0, lightingSet);
+
+            LightingPC pc = makeLightingConstants(scene);
+            backend->pushConstants(cmd, lightingPipeline, RHI_SHADER_STAGE_FRAGMENT, 0, sizeof(pc), &pc);
+            backend->draw(cmd, 3, 1, 0, 0);
+          }
+        );
+
+        rg.addPass("BloomExtract", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+          [&](RenderGraph::PassBuilder& b) {
+            hdrColor    = b.read(hdrColor, RHI_USAGE_SAMPLED_TEXTURE);
+            bloomBright = b.write(bloomBright, RHI_USAGE_COLOR_ATTACHMENT);
+          },
+          [&](RGResources& res, void* cmd) {
+            void* set = bloomExtractSets[backend->getCurrentFrameIndex()];
+            RHIDescriptorWrite write{ 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(hdrColor), hdrSampler, nullptr, 0, 0 };
+            backend->updateDescriptorSet(set, &write, 1);
+
+            backend->bindPipeline(cmd, bloomExtractPipeline);
+            backend->bindDescriptorSet(cmd, bloomExtractPipeline, 0, set);
+            backend->draw(cmd, 3, 1, 0, 0);
+          }
+        );
+
+        rg.addPass("BloomBlur", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+          [&](RenderGraph::PassBuilder& b) {
+            bloomBright = b.read(bloomBright, RHI_USAGE_SAMPLED_TEXTURE);
+            bloomBlur   = b.write(bloomBlur, RHI_USAGE_COLOR_ATTACHMENT);
+          },
+          [&](RGResources& res, void* cmd) {
+            void* set = bloomBlurSets[backend->getCurrentFrameIndex()];
+            RHIDescriptorWrite write{ 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(bloomBright), hdrSampler, nullptr, 0, 0 };
+            backend->updateDescriptorSet(set, &write, 1);
+
+            backend->bindPipeline(cmd, bloomBlurPipeline);
+            backend->bindDescriptorSet(cmd, bloomBlurPipeline, 0, set);
+            backend->draw(cmd, 3, 1, 0, 0);
+          }
+        );
+
+        rg.addPass("Composite", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+          [&](RenderGraph::PassBuilder& b) {
+            hdrColor  = b.read(hdrColor, RHI_USAGE_SAMPLED_TEXTURE);
+            bloomBlur = b.read(bloomBlur, RHI_USAGE_SAMPLED_TEXTURE);
+            hdrFinal  = b.write(hdrFinal, RHI_USAGE_COLOR_ATTACHMENT);
+          },
+          [&](RGResources& res, void* cmd) {
+            void* set = compositeSets[backend->getCurrentFrameIndex()];
+            RHIDescriptorWrite writes[2] = {
+              { 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(hdrColor), hdrSampler, nullptr, 0, 0 },
+              { 1, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(bloomBlur), hdrSampler, nullptr, 0, 0 },
+            };
+            backend->updateDescriptorSet(set, writes, 2);
+
+            backend->bindPipeline(cmd, compositePipeline);
+            backend->bindDescriptorSet(cmd, compositePipeline, 0, set);
+            backend->draw(cmd, 3, 1, 0, 0);
+          }
+        );
+
+        rg.addPass("Present", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+          [&](RenderGraph::PassBuilder& b) {
+            switch (debugViewMode) {
+              case 1:  gAlbedo     = b.read(gAlbedo,     RHI_USAGE_SAMPLED_TEXTURE); break;
+              case 2:  gNormal     = b.read(gNormal,     RHI_USAGE_SAMPLED_TEXTURE); break;
+              case 3:  gDepth      = b.read(gDepth,      RHI_USAGE_SAMPLED_TEXTURE); break;
+              case 4:  bloomBright = b.read(bloomBright, RHI_USAGE_SAMPLED_TEXTURE); break;
+              case 5:  bloomBlur   = b.read(bloomBlur,   RHI_USAGE_SAMPLED_TEXTURE); break;
+              default: hdrFinal    = b.read(hdrFinal,    RHI_USAGE_SAMPLED_TEXTURE); break;
+            }
+            backbuffer = b.write(backbuffer, RHI_USAGE_COLOR_ATTACHMENT);
+          },
+          [&](RGResources& res, void* cmd) {
+            void* source;
+            void* sampler;
+            switch (debugViewMode) {
+              case 1:  source = res.get(gAlbedo);     sampler = gbufferSampler; break;
+              case 2:  source = res.get(gNormal);     sampler = gbufferSampler; break;
+              case 3:  source = res.get(gDepth);      sampler = gbufferSampler; break;
+              case 4:  source = res.get(bloomBright); sampler = hdrSampler;     break;
+              case 5:  source = res.get(bloomBlur);   sampler = hdrSampler;     break;
+              default: source = res.get(hdrFinal);    sampler = hdrSampler;     break;
+            }
+
+            void* presentSet = presentSets[backend->getCurrentFrameIndex()];
+            RHIDescriptorWrite write{ 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, source, sampler, nullptr, 0, 0 };
+            backend->updateDescriptorSet(presentSet, &write, 1);
+
+            backend->bindPipeline(cmd, presentPipeline);
+            backend->bindDescriptorSet(cmd, presentPipeline, 0, presentSet);
+
+            PresentPC pc = makePresentConstants(1.0f, debugViewMode);
+            backend->pushConstants(cmd, presentPipeline, RHI_SHADER_STAGE_FRAGMENT, 0, sizeof(pc), &pc);
+            backend->draw(cmd, 3, 1, 0, 0);
+          }
+        );
+
+        const auto recordStart = std::chrono::high_resolution_clock::now();
         rg.compile();
         rg.plan();
         rg.allocate();
         rg.execute(cmdBuf);
-        rg.reset();
+        cpuRecordMs = std::chrono::duration<float, std::milli>(std::chrono::high_resolution_clock::now() - recordStart).count();
+        if (frameCount == 0 || requestGraphDump) {
+          rg.dumpJSON("graph.json");
+          requestGraphDump = false;
+        }
       }
 
       beginDebugUIFrame();
       ImGui::Begin("Cascade Renderer Debug");
       ImGui::Text("FPS: %.1f", ImGui::GetIO().Framerate);
       ImGui::Text("Frame: %llu", frameCount++);
+      ImGui::Combo("View", &debugViewMode, kDebugViewModes, IM_ARRAYSIZE(kDebugViewModes));
+
       ImGui::Separator();
       drawScenePanel(scene, modelPath);
+
+      ImGui::Separator();
+      ImGui::Text("GPU");
+      ImGui::Dummy(ImVec2(0.0f, 4.0f));
+      pushGpuHistorySample(gpuHistory, rg.passTimings(), cpuRecordMs);
+      renderGpuHistoryGraph(gpuHistory);
+
+      ImGui::Separator();
+      ImGui::Text("Memory");
+      if (ImGui::Button("Dump graph.json")) requestGraphDump = true;
+      renderMemoryGraph(rg);
       ImGui::End();
       renderDebugUI(renderer);
+
+      rg.reset();
 
       renderer.endFrame();
     }
 
     rg.dumpJSON("graph.json");
 
-    backend->destroyPipeline(cubePipeline);
+    // Resources below are destroyed directly, not through the render graph's own
+    // frame-in-flight-aware release path - wait for any still-pending command buffer
+    // to finish before tearing them down.
+    backend->waitIdle();
+
+    backend->destroySampler(hdrSampler);
+    freePerFrameSets(backend, presentSets);
+    backend->destroyPipeline(presentPipeline);
+    backend->destroyDescriptorSetLayout(presentSetLayout);
+
+    freePerFrameSets(backend, compositeSets);
+    backend->destroyPipeline(compositePipeline);
+    backend->destroyDescriptorSetLayout(compositeSetLayout);
+
+    freePerFrameSets(backend, bloomBlurSets);
+    backend->destroyPipeline(bloomBlurPipeline);
+    backend->destroyDescriptorSetLayout(bloomBlurSetLayout);
+
+    freePerFrameSets(backend, bloomExtractSets);
+    backend->destroyPipeline(bloomExtractPipeline);
+    backend->destroyDescriptorSetLayout(bloomExtractSetLayout);
+
+    backend->destroySampler(gbufferSampler);
+    freePerFrameSets(backend, lightingSets);
+    backend->destroyPipeline(lightingPipeline);
+    backend->destroyDescriptorSetLayout(lightingSetLayout);
+
+    backend->destroyPipeline(gbufferPipeline);
+
     backend->destroyBuffer(vertexBuffer);
     backend->destroyBuffer(indexBuffer);
 

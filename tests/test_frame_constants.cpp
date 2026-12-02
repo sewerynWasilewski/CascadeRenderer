@@ -60,7 +60,9 @@ TEST_CASE("makeLightingConstants packs camera, light and ambient") {
   checkMat4(pc.invViewProj * scene.camera.viewProjection(), glm::mat4(1.0f), 1e-4f);
 }
 
-TEST_CASE("makePresentConstants forwards exposure") {
+TEST_CASE("makePresentConstants forwards exposure and debug mode") {
   CHECK(near(makePresentConstants(0.75f).exposure, 0.75f));
   CHECK(near(makePresentConstants().exposure, 1.0f));
+  CHECK(makePresentConstants(1.0f, 3).debugMode == 3);
+  CHECK(makePresentConstants().debugMode == 0);
 }

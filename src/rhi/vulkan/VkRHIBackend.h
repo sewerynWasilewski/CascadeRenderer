@@ -4,6 +4,7 @@
 #include "VkRHIAllocator.h"
 #include "../../rg/RGTypes.h"
 #include <vector>
+#include <algorithm>
 
 struct VkRHINativeHandles {
   VkInstance       instance;
@@ -19,6 +20,7 @@ struct VkRHIImage {
   VkImage          image     = VK_NULL_HANDLE;
   VkImageView      imageView = VK_NULL_HANDLE;
   RHITextureFormat format    = RHI_FORMAT_UNDEFINED;
+  VkExtent2D       extent    = {0, 0};
 };
 
 class VkRHIBackend final : public IRHIBackend {
@@ -40,8 +42,10 @@ public:
 
   void bindMemory(void* gpuHandle, RHIResourceKind kind, RHIMemoryBlock block, u64 offset) override;
   void emitBarrier(const RHIBarrierInfo& info, void* cmdBuf) override;
-  void beginPass(void* cmdBuf, RHIPassType type, void* colorAttachment) override;
+  void beginPass(void* cmdBuf, RHIPassType type, void* const* colorAttachments, u32 colorAttachmentCount, void* depthAttachment) override;
   void endPass(void* cmdBuf) override;
+  void* createSampler(const RHISamplerDesc& desc) override;
+  void  destroySampler(void* handle) override;
 
   void* createPipeline(const RHIPipelineDesc& desc) override;
   void  destroyPipeline(void* handle) override;
@@ -52,11 +56,30 @@ public:
                        u32 offset, u32 size, const void* data) override;
   void  drawIndexed(void* cmdBuf, u32 indexCount, u32 instanceCount,
                      u32 firstIndex, i32 vertexOffset, u32 firstInstance) override;
+  void  draw(void* cmdBuf, u32 vertexCount, u32 instanceCount,
+             u32 firstVertex, u32 firstInstance) override;
   void beginFrame() override;
   void endFrame() override;
+  void waitIdle() override { vkDeviceWaitIdle(mDevice); }
   void createSwapChain(void* nativeSurface, u32 framebufferWidth, u32 framebufferHeight) override;
 
-  void* getCurrentCommandBuffer()    const override { return m_CommandBuffer; }
+  void* createDescriptorSetLayout(const RHIDescriptorBinding* bindings, u32 bindingCount) override;
+  void  destroyDescriptorSetLayout(void* layoutHandle) override;
+  void* allocateDescriptorSet(void* layoutHandle) override;
+  void  freeDescriptorSet(void* setHandle) override;
+  void  updateDescriptorSet(void* setHandle, const RHIDescriptorWrite* writes, u32 writeCount) override;
+  void  bindDescriptorSet(void* cmdBuf, void* pipelineHandle, u32 setIndex, void* setHandle) override;
+
+  void*  createTimestampQueryPool(u32 queryCount) override;
+  void   destroyQueryPool(void* pool) override;
+  void   resetQueryPool(void* cmdBuf, void* pool, u32 firstQuery, u32 queryCount) override;
+  void   writeTimestamp(void* cmdBuf, void* pool, u32 query, bool isStart) override;
+  bool   getTimestampResults(void* pool, u32 firstQuery, u32 queryCount, u64* outTimestamps) override;
+  double getTimestampPeriodNs() const override;
+
+  void* getCurrentCommandBuffer()    const override { return m_Frames[m_CurrentFrame].commandBuffer; }
+  u32   getCurrentFrameIndex()       const override { return m_CurrentFrame; }
+  u32   getMaxFramesInFlight()       const override { return kMaxFramesInFlight; }
   void* getCurrentSwapchainTarget()  const override;
   void* getCurrentSwapchainImage() const override;
   void  getSwapchainExtent(u32& width, u32& height) const override {
@@ -73,9 +96,22 @@ private:
 
   bool checkValidationLayerSupport();
 
+  // Frames in flight: CPU can be recording slot (frameIndex % kMaxFramesInFlight) while
+  // the GPU is still working through a previous slot's submission, instead of the whole
+  // queue stalling every frame. See ideas.md #14.
+  static constexpr u32 kMaxFramesInFlight = 2;
+  u32 m_CurrentFrame = 0;
+
+  struct FrameData {
+    VkCommandBuffer commandBuffer        = VK_NULL_HANDLE;
+    VkFence         inFlightFence        = VK_NULL_HANDLE;
+    VkSemaphore     imageAvailableSemaphore = VK_NULL_HANDLE;
+    VkSemaphore     renderFinishedSemaphore = VK_NULL_HANDLE;
+  };
+  FrameData m_Frames[kMaxFramesInFlight];
+
   VkSurfaceKHR m_Surface          = VK_NULL_HANDLE;
   VkCommandPool m_CommandPool     = VK_NULL_HANDLE;
-  VkCommandBuffer m_CommandBuffer = VK_NULL_HANDLE;
   VkInstance               mInstance       = VK_NULL_HANDLE;
   VkDebugUtilsMessengerEXT mDebugMessenger = VK_NULL_HANDLE;
   VkPhysicalDevice         mPhysicalDevice = VK_NULL_HANDLE;
@@ -83,15 +119,16 @@ private:
   VkQueue                  mGraphicsQueue  = VK_NULL_HANDLE;
   u32                      mGraphicsQueueFamily = RG_INVALID_ID;
   VkSwapchainKHR           m_Swapchain = VK_NULL_HANDLE;
+  std::vector<VkSampler> m_Samplers;
   std::vector<VkImage>     m_SwapchainImages;
   std::vector<VkImageView> m_SwapchainImageViews;
   std::vector<VkRHIImage>  m_SwapchainRHIImages; // built once, no per-frame allocation
   uint32_t m_CurrentImageIndex = 0;
   VkFormat m_SwapchainImageFormat = VK_FORMAT_UNDEFINED;
   VkExtent2D m_SwapchainExtent = {0, 0};
-  VkSemaphore m_ImageAvailableSemaphore = VK_NULL_HANDLE;
-  VkSemaphore m_RenderFinishedSemaphore = VK_NULL_HANDLE;
   bool m_InRendering = false; // true between vkCmdBeginRendering and vkCmdEndRendering - passes with no color attachment skip both
+  VkDescriptorPool m_DescriptorPool = VK_NULL_HANDLE;
+  std::vector<VkDescriptorSetLayout> m_DescriptorSetLayouts;
 
   VkRHINativeHandles mNativeHandles{};
   VkRHIAllocator mAllocator;

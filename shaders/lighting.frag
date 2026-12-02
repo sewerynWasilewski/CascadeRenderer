@@ -29,7 +29,7 @@ void main() {
 
   vec3 N = normalize(texture(gbufferNormal, inUv).rgb);
 
-  vec4 clip = vec4(inUv.x * 2.0 - 1.0, 1.0 - inUv.y * 2.0, depth, 1.0);
+  vec4 clip = vec4(inUv.x * 2.0 - 1.0, inUv.y * 2.0 - 1.0, depth, 1.0);
   vec4 world = pc.invViewProj * clip;
   vec3 worldPos = world.xyz / world.w;
 

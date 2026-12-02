@@ -15,4 +15,4 @@ struct MeshDraw {
 
 std::vector<MeshDraw> buildMeshDraws(const Scene& scene);
 LightingPC            makeLightingConstants(const Scene& scene);
-PresentPC             makePresentConstants(float exposure = 1.0f);
+PresentPC             makePresentConstants(float exposure = 1.0f, i32 debugMode = 0);

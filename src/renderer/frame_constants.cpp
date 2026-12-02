@@ -22,6 +22,6 @@ LightingPC makeLightingConstants(const Scene& scene) {
   return pc;
 }
 
-PresentPC makePresentConstants(float exposure) {
-  return PresentPC{ exposure };
+PresentPC makePresentConstants(float exposure, i32 debugMode) {
+  return PresentPC{ exposure, debugMode };
 }

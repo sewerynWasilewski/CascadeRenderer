@@ -17,7 +17,10 @@ struct AcquiredHandle {
 // frames as long as their type, descriptor, and memory type all match.
 class TransientResourcePool {
 public:
-  void setBackend(IRHIBackend* backend) { mBackend = backend; }
+  void setBackend(IRHIBackend* backend) {
+    mBackend = backend;
+    mPendingRelease.assign(backend->getMaxFramesInFlight(), {});
+  }
 
   AcquiredHandle tryAcquire(RHIResourceKind kind, u64 descHash, u32 memType) {
     auto it = mFreeList.find({kind, descHash, memType});
@@ -27,53 +30,44 @@ public:
     return result;
   }
 
-  void release(RHIResourceKind kind, u64 descHash, u32 memType, void* handle, RHIUsage last_usage) {
+  // handle isn't reused until frameSlot comes around again - by then beginFrame() has
+  // already waited on that slot's fence, so the GPU work that last touched it is done.
+  void release(RHIResourceKind kind, u64 descHash, u32 memType, void* handle, RHIUsage last_usage, u32 frameSlot) {
+    mPendingRelease[frameSlot][{kind, descHash, memType}].push_back({handle, last_usage});
+  }
+
+  // For releasing a handle no GPU work has touched yet this frame (e.g. compile() called
+  // again before reset(), reassigning a resource that was only ever tryAcquire()'d earlier
+  // in this same frame) - safe to make available again immediately, no slot delay needed.
+  void releaseImmediate(RHIResourceKind kind, u64 descHash, u32 memType, void* handle, RHIUsage last_usage) {
     mFreeList[{kind, descHash, memType}].push_back({handle, last_usage});
   }
 
-  // Destroys all free handles for one memory type.
-  // Must be called before rebinding memory — vkBindImageMemory/vkBindBufferMemory can
-  // only be called once per Vulkan object, so a pooled handle from a previous frame
-  // carries a stale memory binding and cannot be reused at a new offset.
-  void flushMemoryType(u32 memType) {
-    assert(mBackend);
-    for (auto it = mFreeList.begin(); it != mFreeList.end(); ) {
-      if (it->first.memType == memType) {
-        switch(it->first.kind) { 
-          case RHIResourceKind::RHI_RESOURCE_TEXTURE: 
-            for (auto& e : it->second)
-              mBackend->destroyImage(e.handle);
-            break; 
-          case RHIResourceKind::RHI_RESOURCE_BUFFER:
-            for (auto& e : it->second)
-              mBackend->destroyBuffer(e.handle);
-            break; 
-        }
-
-        it = mFreeList.erase(it);
-      } else {
-        ++it;
-      }
+  void promote(u32 frameSlot) {
+    auto& pending = mPendingRelease[frameSlot];
+    for (auto it = pending.begin(); it != pending.end(); ) {
+      auto& dst = mFreeList[it->first];
+      dst.insert(dst.end(), it->second.begin(), it->second.end());
+      it = pending.erase(it);
     }
   }
 
-  // Destroys all free handles. Call on shutdown or when memory pressure requires eviction.
+  // Destroys all free handles for one memory type (mFreeList and anything still pending
+  // release in any slot). Must be called before rebinding memory — vkBindImageMemory/
+  // vkBindBufferMemory can only be called once per Vulkan object, so a pooled handle from
+  // a previous frame carries a stale memory binding and cannot be reused at a new offset.
+  void flushMemoryType(u32 memType) {
+    assert(mBackend);
+    destroyMatching(mFreeList, memType);
+    for (auto& pending : mPendingRelease) destroyMatching(pending, memType);
+  }
+
+  // Destroys all free handles, including anything still pending release. Call on shutdown
+  // or when memory pressure requires eviction.
   void flush() {
     assert(mBackend);
-    for (auto& [key, entries] : mFreeList){
-      switch(key.kind) { 
-        case RHIResourceKind::RHI_RESOURCE_TEXTURE: 
-          for (auto& e : entries)
-            mBackend->destroyImage(e.handle);
-          break; 
-        case RHIResourceKind::RHI_RESOURCE_BUFFER:
-          for (auto& e : entries)
-            mBackend->destroyBuffer(e.handle);
-          break; 
-      }
-    }
-
-    mFreeList.clear();
+    destroyAll(mFreeList);
+    for (auto& pending : mPendingRelease) destroyAll(pending);
   }
 
 private:
@@ -96,6 +90,36 @@ private:
     RHIUsage last_usage;
   };
 
-  std::unordered_map<PoolKey, std::vector<Entry>, PoolKeyHash> mFreeList;
+  using FreeMap = std::unordered_map<PoolKey, std::vector<Entry>, PoolKeyHash>;
+
+  void destroyEntries(RHIResourceKind kind, const std::vector<Entry>& entries) {
+    switch (kind) {
+      case RHIResourceKind::RHI_RESOURCE_TEXTURE:
+        for (auto& e : entries) mBackend->destroyImage(e.handle);
+        break;
+      case RHIResourceKind::RHI_RESOURCE_BUFFER:
+        for (auto& e : entries) mBackend->destroyBuffer(e.handle);
+        break;
+    }
+  }
+
+  void destroyMatching(FreeMap& map, u32 memType) {
+    for (auto it = map.begin(); it != map.end(); ) {
+      if (it->first.memType == memType) {
+        destroyEntries(it->first.kind, it->second);
+        it = map.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  void destroyAll(FreeMap& map) {
+    for (auto& [key, entries] : map) destroyEntries(key.kind, entries);
+    map.clear();
+  }
+
+  FreeMap mFreeList;
+  std::vector<FreeMap> mPendingRelease; // indexed by frame slot
   IRHIBackend* mBackend = nullptr;
 };

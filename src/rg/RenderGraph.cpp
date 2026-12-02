@@ -84,6 +84,7 @@ inline u32 RenderGraph::registerResource(const char* name, RHIMemoryType memoryT
 
   mGPUHandles.push_back(nullptr);
   mLastUsages.push_back(RHI_USAGE_NONE);
+  mNeedsBind.push_back(false);
 
   return id; 
 }
@@ -249,19 +250,22 @@ void RenderGraph::compile() {
   // Release any handle from a previous compile() call before acquiring a new one —
   // compile() may be called multiple times without reset() in between (e.g. late pass added).
   assert(mBackend);
+  mResourcePool.promote(mBackend->getCurrentFrameIndex());
   for (u32 i = 0; i < static_cast<u32>(mResources.size()); i++) {
     if (mResources[i].type       != RG_RESOURCE_TRANSIENT) continue;
     if (mResources[i].first_pass == RG_INVALID_ID)         continue;
     const u32 memType = static_cast<u32>(mResources[i].memory_type);
     if (mGPUHandles[i])
-      mResourcePool.release(mResources[i].kind, mResources[i].desc_hash, memType, mGPUHandles[i], mLastUsages[i]);
+      mResourcePool.releaseImmediate(mResources[i].kind, mResources[i].desc_hash, memType, mGPUHandles[i], mLastUsages[i]);
     const AcquiredHandle acquired = mResourcePool.tryAcquire(mResources[i].kind, mResources[i].desc_hash, memType);
     if (acquired.handle) {
       mGPUHandles[i] = acquired.handle;
       mLastUsages[i] = acquired.last_usage;
+      mNeedsBind[i] = false;
     } else {
       createRHIHandle(i);
       mLastUsages[i] = RHI_USAGE_NONE;
+      mNeedsBind[i] = true;
     }
   }
   
@@ -350,9 +354,7 @@ void RenderGraph::plan() {
   for (u32 memType = 0; memType <= MAX_RHI_MEMORY_TYPE_INDEX; memType++) {
     std::vector<u32> sorted;
     for (u32 i = 0; i < static_cast<u32>(mResources.size()); i++) {
-      if (mResources[i].type        != RG_RESOURCE_TRANSIENT)              continue;
-      if (mResources[i].memory_type != static_cast<RHIMemoryType>(memType)) continue;
-      if (mResources[i].first_pass  == RG_INVALID_ID)                      continue;
+      if (!isTransientInMemType(i, memType)) continue;
       sorted.push_back(i);
     }
 
@@ -451,38 +453,49 @@ void RenderGraph::allocate() {
   }
 
   for (u32 memType = 0; memType <= MAX_RHI_MEMORY_TYPE_INDEX; memType++) {
-    if (!mShouldReallocate[memType]) continue; 
+    const u32 numResources = static_cast<u32>(mResources.size());
 
+    if (!mShouldReallocate[memType]) {
+      // Pool itself doesn't need resizing, but tryAcquire() in compile() may still have
+      // missed the pool (frame-in-flight generation delay) for an individual resource
+      // whose shape didn't change - that one has a fresh, unbound handle from this frame.
+      for (u32 i = 0; i < numResources; i++) {
+        if (!isTransientInMemType(i, memType)) continue;
+        if (!mNeedsBind[i]) continue;
+
+        mBackend->bindMemory(mGPUHandles[i], mResources[i].kind, mMemoryPools[memType], mResources[i].physical_range.offset);
+        mNeedsBind[i] = false;
+      }
+      continue;
+    }
+
+    // Rare (pool resize only) - safe to pay a full wait here, since destroying handles
+    // below must not race any frame-in-flight slot that hasn't rotated back yet.
+    mBackend->waitIdle();
     mResourcePool.flushMemoryType(memType);
 
     if(mPlannedPoolSizes[memType] > mMemoryPools[memType].size){
-      if (mMemoryPools[memType].size > 0) 
+      if (mMemoryPools[memType].size > 0)
         mBackend->freePool(mMemoryPools[memType]);
       mMemoryPools[memType] = mBackend->allocatePool(mPlannedPoolSizes[memType] * kMemorySlackMul, static_cast<RHIMemoryType>(memType));
     }
 
-    const u32 numResources = static_cast<u32>(mResources.size()); 
-    for(u32 i = 0; i < numResources; i++){ 
-      if (mResources[i].type != RG_RESOURCE_TRANSIENT) continue;
-      if (mResources[i].first_pass == RG_INVALID_ID) continue;
-      if (mResources[i].memory_type != static_cast<RHIMemoryType>(memType)) continue;
+    for(u32 i = 0; i < numResources; i++){
+      if (!isTransientInMemType(i, memType)) continue;
 
       destroyRHIHandle(i);
       createRHIHandle(i);
       mBackend->bindMemory(mGPUHandles[i], mResources[i].kind, mMemoryPools[memType], mResources[i].physical_range.offset);
+      mNeedsBind[i] = false;
     }
 
     // Generate Aliasing Barriers
 
     for (u32 a = 0; a < numResources; a++) {
-      if (mResources[a].type != RG_RESOURCE_TRANSIENT) continue;
-      if (mResources[a].first_pass == RG_INVALID_ID) continue;
-      if (mResources[a].memory_type != static_cast<RHIMemoryType>(memType)) continue;
+      if (!isTransientInMemType(a, memType)) continue;
 
       for (u32 b = a + 1; b < numResources; b++) {
-        if (mResources[b].type != RG_RESOURCE_TRANSIENT) continue;
-        if (mResources[b].first_pass == RG_INVALID_ID) continue;
-        if (mResources[b].memory_type != static_cast<RHIMemoryType>(memType)) continue;
+        if (!isTransientInMemType(b, memType)) continue;
 
         const auto& ra = mResources[a].physical_range;
         const auto& rb = mResources[b].physical_range;
@@ -515,9 +528,54 @@ void RenderGraph::allocate() {
   } 
 }
 
+u32 RenderGraph::beginProfiling(void* cmdBuf, u32 passCount) {
+  if (!mProfilingEnabled || passCount == 0) return 0;
+
+  const u32 frameSlot      = mBackend->getCurrentFrameIndex();
+  const u32 slotCount      = mBackend->getMaxFramesInFlight();
+  const u32 queriesPerSlot = passCount * 2;
+  const u32 neededTotal    = queriesPerSlot * slotCount;
+
+  if (neededTotal > mQueryPoolCapacity) {
+    if (mQueryPool) mBackend->destroyQueryPool(mQueryPool);
+    mQueryPool = mBackend->createTimestampQueryPool(neededTotal);
+    mQueryPoolCapacity = neededTotal;
+    mQueriesPerSlot = queriesPerSlot;
+    mLastQueryPassNamesPerSlot.assign(slotCount, {});
+  } else if (mLastQueryPassNamesPerSlot[frameSlot].size() == passCount) {
+    const u32 base = frameSlot * mQueriesPerSlot;
+    std::vector<u64> raw(queriesPerSlot);
+    if (mBackend->getTimestampResults(mQueryPool, base, queriesPerSlot, raw.data())) {
+      const double periodNs = mBackend->getTimestampPeriodNs();
+      mPassTimings.clear();
+      mPassTimings.reserve(passCount);
+      for (u32 gi = 0; gi < passCount; gi++) {
+        const u64 ticks = raw[gi * 2 + 1] - raw[gi * 2];
+        mPassTimings.push_back({ mLastQueryPassNamesPerSlot[frameSlot][gi], static_cast<float>(ticks * periodNs / 1e6) });
+      }
+    }
+  }
+
+  const u32 queryBase = frameSlot * mQueriesPerSlot;
+  mBackend->resetQueryPool(cmdBuf, mQueryPool, queryBase, queriesPerSlot);
+  return queryBase;
+}
+
+void RenderGraph::endProfiling(u32 passCount) {
+  if (!mProfilingEnabled || passCount == 0) return;
+
+  const u32 frameSlot = mBackend->getCurrentFrameIndex();
+  mLastQueryPassNamesPerSlot[frameSlot].clear();
+  mLastQueryPassNamesPerSlot[frameSlot].reserve(passCount);
+  for (u32 gi = 0; gi < passCount; gi++) mLastQueryPassNamesPerSlot[frameSlot].push_back(mPasses[mSortedPasses[gi]].name);
+}
+
 void RenderGraph::execute(void* cmdBuf) {
   assert(mBackend);
   assert(mCompiled && "call compile() before execute()");
+
+  const u32 passCount = static_cast<u32>(mSortedPasses.size());
+  const u32 queryBase  = beginProfiling(cmdBuf, passCount);
 
   // TO DO: Loop can be optimized, currently time complexity is O(P*B)
   // TO DO: Currently execute doesnt support cross-queue barrier (semaphores), later needs implemntation
@@ -543,21 +601,55 @@ void RenderGraph::execute(void* cmdBuf) {
     const RHIPassType rhiType = (pass.flags & RG_PASS_RASTER)  ? RHI_PASS_RASTER  :
                                 (pass.flags & RG_PASS_COMPUTE) ? RHI_PASS_COMPUTE : RHI_PASS_COPY;
 
-    // First resource this pass writes as a color attachment - single-attachment only for
-    // now, MRT (multiple color attachments) needs beginPass() to take an array later.
-    void* colorAttachment = nullptr;
+    void* colorAttachments[RHI_MAX_COLOR_ATTACHMENTS]{};
+    u32 colorAttachmentCount = 0;
+    void* depthAttachment = nullptr;
+
     for (u32 u = pass.first_usage; u < pass.first_usage + pass.usage_count; u++) {
-      if (mUsages[u].is_write && (mUsages[u].usage & RHI_USAGE_COLOR_ATTACHMENT) != 0) {
-        colorAttachment = mGPUHandles[mUsages[u].resource_id];
-        break;
+      if (!mUsages[u].is_write) continue;
+      void* handle = mGPUHandles[mUsages[u].resource_id];
+      if (!handle) continue;
+
+      if ((mUsages[u].usage & RHI_USAGE_COLOR_ATTACHMENT) != 0) {
+        if (colorAttachmentCount < RHI_MAX_COLOR_ATTACHMENTS) {
+          colorAttachments[colorAttachmentCount++] = handle;
+        } else { 
+          throw std::runtime_error("beginPass: colorAttachmentCount exceeds RHI_MAX_COLOR_ATTACHMENTS.");
+        }
+      } else if ((mUsages[u].usage & RHI_USAGE_DEPTH_ATTACHMENT) != 0) {
+        if (depthAttachment == nullptr) {
+          depthAttachment = handle;
+        }
       }
     }
 
-    mBackend->beginPass(cmdBuf, rhiType, colorAttachment);
+    if (mProfilingEnabled) mBackend->writeTimestamp(cmdBuf, mQueryPool, queryBase + gi * 2, true);
+    mBackend->beginPass(cmdBuf, rhiType, colorAttachments, colorAttachmentCount, depthAttachment);
     RGResources res(*this);
     mExecutors[passId]->execute(res, cmdBuf);
     mBackend->endPass(cmdBuf);
+    if (mProfilingEnabled) mBackend->writeTimestamp(cmdBuf, mQueryPool, queryBase + gi * 2 + 1, false);
   }
+
+  endProfiling(passCount);
+}
+
+std::vector<RGResourceSnapshot> RenderGraph::resourceSnapshot() const {
+  std::vector<RGResourceSnapshot> out;
+  out.reserve(mResources.size());
+
+  for (u32 i = 0; i < static_cast<u32>(mResources.size()); i++) {
+    const RGResourceData& r = mResources[i];
+    if (r.first_pass == RG_INVALID_ID) continue; // culled this frame
+
+    u64 byteSize = r.physical_range.size;
+    if (byteSize == 0 && mGPUHandles[i] != nullptr)
+      byteSize = mBackend->getMemoryRequirements(mGPUHandles[i], r.kind).size;
+
+    out.push_back({ r.name, r.kind, r.type, r.memory_type, r.first_pass, r.last_pass,
+                     r.physical_range.offset, r.physical_range.size, byteSize });
+  }
+  return out;
 }
 
 void RenderGraph::dumpJSON(const char* path) const {
@@ -584,13 +676,22 @@ void RenderGraph::dumpJSON(const char* path) const {
   fprintf(f, "  \"resources\": [\n");
   for (u32 i = 0; i < static_cast<u32>(mResources.size()); i++) {
     const RGResourceData& r = mResources[i];
-    fprintf(f, "    {\"id\":%u,\"name\":\"%s\",\"kind\":%u,\"memory_type\":%u,\"first_pass\":", i, r.name, (u32)r.kind, (u32)r.memory_type);
+    fprintf(f, "    {\"id\":%u,\"name\":\"%s\",\"kind\":%u,\"type\":%u,\"memory_type\":%u,\"first_pass\":", i, r.name, (u32)r.kind, (u32)r.type, (u32)r.memory_type);
     id_or_null(r.first_pass);
     fprintf(f, ",\"last_pass\":");
     id_or_null(r.last_pass);
-    fprintf(f, ",\"offset\":%llu,\"size\":%llu}%s\n",
+
+    // physical_range.size is only ever set for pooled (transient) resources - 0 for
+    // external/persistent ones, since they're never placed in the pool. byte_size instead
+    // reports what the backend actually allocated for ANY resource with a live GPU handle,
+    // so external/persistent resources can still be drawn to scale (just not pool-packed).
+    u64 byteSize = r.physical_range.size;
+    if (byteSize == 0 && mGPUHandles[i] != nullptr) {
+      byteSize = mBackend->getMemoryRequirements(mGPUHandles[i], r.kind).size;
+    }
+    fprintf(f, ",\"offset\":%llu,\"size\":%llu,\"byte_size\":%llu}%s\n",
       (unsigned long long)r.physical_range.offset, (unsigned long long)r.physical_range.size,
-      i + 1 < mResources.size() ? "," : "");
+      (unsigned long long)byteSize, i + 1 < mResources.size() ? "," : "");
   }
   fprintf(f, "  ],\n");
 
@@ -618,10 +719,11 @@ void RenderGraph::dumpJSON(const char* path) const {
 
 void RenderGraph::reset() {
   if (mBackend) {
+    const u32 frameSlot = mBackend->getCurrentFrameIndex();
     for (u32 i = 0; i < static_cast<u32>(mResources.size()); i++) {
       if (mResources[i].type != RG_RESOURCE_TRANSIENT) continue;
       if (!mGPUHandles[i]) continue;
-      mResourcePool.release(mResources[i].kind, mResources[i].desc_hash, mResources[i].memory_type, mGPUHandles[i], mLastUsages[i]); 
+      mResourcePool.release(mResources[i].kind, mResources[i].desc_hash, mResources[i].memory_type, mGPUHandles[i], mLastUsages[i], frameSlot);
     }
   }
   mPasses.clear();
@@ -633,18 +735,24 @@ void RenderGraph::reset() {
   mExecutors.clear();
   mGPUHandles.clear();
   mLastUsages.clear();
+  mNeedsBind.clear();
   mCompiled = false;
   mEpoch++;
 }
 
 void RenderGraph::destroy() {
   reset();
-  mResourcePool.flush();
   if (mBackend) {
+    mBackend->waitIdle();
+    mResourcePool.flush();
     for (auto& pool : mMemoryPools)
       if (pool.size > 0) mBackend->freePool(pool);
+    if (mQueryPool) mBackend->destroyQueryPool(mQueryPool);
   }
-  
+  mQueryPool = nullptr;
+  mQueryPoolCapacity = 0;
+  mQueriesPerSlot = 0;
+
   for(auto& [key, persistentEntry] : mPersistentResources)
     destroyRHIHandle(persistentEntry.kind, persistentEntry.handle);
 
@@ -653,6 +761,12 @@ void RenderGraph::destroy() {
   mPlanHashes       = {};
   mShouldReallocate = {};
   mBackend = nullptr;
+}
+
+inline bool RenderGraph::isTransientInMemType(u32 resIndex, u32 memType) const {
+  return mResources[resIndex].type        == RG_RESOURCE_TRANSIENT
+      && mResources[resIndex].first_pass  != RG_INVALID_ID
+      && mResources[resIndex].memory_type == static_cast<RHIMemoryType>(memType);
 }
 
 inline void RenderGraph::destroyRHIHandle(u32 resIndex){

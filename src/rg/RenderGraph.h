@@ -15,6 +15,25 @@
 #include "TransientResourcePool.h"
 #include "rhi/IRHIBackend.h"
 
+struct RGPassTiming {
+  const char* name;
+  float       gpuTimeMs;
+};
+
+// Live snapshot of one resource's placement, for runtime visualization (see dumpJSON()
+// for the on-disk equivalent consumed by scripts/visualize_memory.py).
+struct RGResourceSnapshot {
+  const char*     name;
+  RHIResourceKind kind;
+  RGResourceType  type;
+  RHIMemoryType   memory_type;
+  u32             first_pass;
+  u32             last_pass;
+  u64             offset;    // physical_range.offset - 0 for external/persistent resources
+  u64             size;      // physical_range.size   - 0 for external/persistent resources
+  u64             byte_size; // what the backend actually allocated - set for any live GPU handle
+};
+
 class RenderGraph {
   friend class RGResources;
 public:
@@ -79,10 +98,22 @@ public:
   // 3. Per group: simulate lifetimes with internal free list, assign offsets, compute totalBytes
   void plan();
   void allocate(); 
-  void execute(void* cmdBuf = nullptr);
-  void dumpJSON(const char* path) const; 
-  void reset(); 
-  void destroy(); 
+  void execute(void* cmdBuf);
+  void dumpJSON(const char* path) const;
+  void reset();
+  void destroy();
+
+  // GPU timestamp profiling (two queries per pass) - see RenderGraph::execute() for how
+  // results get read back a frame late. passTimings() reflects the PREVIOUS frame's passes
+  // until profiling has been running for at least one full frame.
+  void setProfilingEnabled(bool enabled) { mProfilingEnabled = enabled; }
+  bool profilingEnabled() const { return mProfilingEnabled; }
+  const std::vector<RGPassTiming>& passTimings() const { return mPassTimings; }
+
+  // Live counterpart to dumpJSON()'s "resources" array - for an in-app memory layout
+  // visualization instead of the offline scripts/visualize_memory.py.
+  std::vector<RGResourceSnapshot> resourceSnapshot() const;
+  u64 memoryPoolSize(u32 memType) const { return mMemoryPools[memType].size; }
 
 private:
   // Per-frame
@@ -95,6 +126,7 @@ private:
   std::vector<std::unique_ptr<RGPassExecute>> mExecutors;
   std::vector<void*>                          mGPUHandles;  // parallel to mResources
   std::vector<RHIUsage>                       mLastUsages;  // last GPU state per handle
+  std::vector<bool>                           mNeedsBind;   // true: compile() created a fresh handle this frame, not yet bound
   bool                                        mCompiled = false;
   u32                                         mEpoch    = 0; // detects cross-frame handle reuse
 
@@ -107,6 +139,13 @@ private:
 
   IRHIBackend*          mBackend = nullptr;
   TransientResourcePool mResourcePool;
+
+  bool                      mProfilingEnabled  = false;
+  void*                     mQueryPool         = nullptr;
+  u32                       mQueryPoolCapacity = 0; // total queries across all slots
+  u32                       mQueriesPerSlot    = 0; // 2x the pass count the pool was sized for
+  std::vector<std::vector<const char*>> mLastQueryPassNamesPerSlot; // indexed by frame slot
+  std::vector<RGPassTiming> mPassTimings;
 
   struct RGPersistentEntry {
     void*           handle;
@@ -127,6 +166,11 @@ private:
 
   inline void destroyRHIHandle(RHIResourceKind kind, void* handle);
   inline void* createRHIHandle(RHIResourceKind kind, RHIResourceDesc desc);
+
+  inline bool isTransientInMemType(u32 resIndex, u32 memType) const;
+
+  u32  beginProfiling(void* cmdBuf, u32 passCount);
+  void endProfiling(u32 passCount);
 };
 
 // Read-only resource accessor passed into execute callbacks. Passes retrieve their concrete
