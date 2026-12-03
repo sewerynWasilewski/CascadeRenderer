@@ -427,7 +427,7 @@ int main(int argc, char** argv) {
           RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1,
                          RHI_FORMAT_RGBA16_FLOAT, RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
 
-        rg.addPass("GBuffer", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+        rg.addPass("GBuffer", RG_PASS_RASTER,
           [&](RenderGraph::PassBuilder& b) {
             gAlbedo = b.write(gAlbedo, RHI_USAGE_COLOR_ATTACHMENT);
             gNormal = b.write(gNormal, RHI_USAGE_COLOR_ATTACHMENT);
@@ -452,7 +452,7 @@ int main(int argc, char** argv) {
           }
         );
 
-        rg.addPass("Lighting", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+        rg.addPass("Lighting", RG_PASS_RASTER,
           [&](RenderGraph::PassBuilder& b) {
             gAlbedo   = b.read(gAlbedo,  RHI_USAGE_SAMPLED_TEXTURE);
             gNormal   = b.read(gNormal,  RHI_USAGE_SAMPLED_TEXTURE);
@@ -477,7 +477,7 @@ int main(int argc, char** argv) {
           }
         );
 
-        rg.addPass("BloomExtract", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+        rg.addPass("BloomExtract", RG_PASS_RASTER,
           [&](RenderGraph::PassBuilder& b) {
             hdrColor    = b.read(hdrColor, RHI_USAGE_SAMPLED_TEXTURE);
             bloomBright = b.write(bloomBright, RHI_USAGE_COLOR_ATTACHMENT);
@@ -493,7 +493,7 @@ int main(int argc, char** argv) {
           }
         );
 
-        rg.addPass("BloomBlur", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+        rg.addPass("BloomBlur", RG_PASS_RASTER,
           [&](RenderGraph::PassBuilder& b) {
             bloomBright = b.read(bloomBright, RHI_USAGE_SAMPLED_TEXTURE);
             bloomBlur   = b.write(bloomBlur, RHI_USAGE_COLOR_ATTACHMENT);
@@ -509,7 +509,7 @@ int main(int argc, char** argv) {
           }
         );
 
-        rg.addPass("Composite", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+        rg.addPass("Composite", RG_PASS_RASTER,
           [&](RenderGraph::PassBuilder& b) {
             hdrColor  = b.read(hdrColor, RHI_USAGE_SAMPLED_TEXTURE);
             bloomBlur = b.read(bloomBlur, RHI_USAGE_SAMPLED_TEXTURE);
