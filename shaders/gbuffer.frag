@@ -12,5 +12,6 @@ void main() {
   vec3 albedo = length(inUv) > 1e-4 ? vec3(inUv, 0.0) : vec3(0.8);
   outAlbedo = vec4(albedo, 1.0);
 
-  outNormal = vec4(normalize(inNormal), 1.0);
+  vec3 normal = length(inNormal) > 1e-4 ? normalize(inNormal) : vec3(0.0, 0.0, 1.0);
+  outNormal = vec4(normal, 1.0);
 }

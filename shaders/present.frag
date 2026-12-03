@@ -17,8 +17,10 @@ void main() {
     return;
   }
   if (pc.debugMode == 2) {
-    vec3 n = normalize(texture(sourceColor, inUv).rgb);
-    outColor = vec4(n * 0.5 + 0.5, 1.0);
+    // Pixels not covered by geometry contain a zero normal; normalize(0) is NaN.
+    vec3  n = texture(sourceColor, inUv).rgb;
+    float len = length(n);
+    outColor = vec4(len > 1e-4 ? n / len * 0.5 + 0.5 : vec3(0.0), 1.0);
     return;
   }
   if (pc.debugMode == 3) {
