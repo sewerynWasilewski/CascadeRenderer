@@ -296,7 +296,17 @@ void RenderGraph::compile() {
         const RGResourceUsage& u = mUsages[idx];
         if (u.resource_id == prevResourceId) continue;
         prevResourceId = u.resource_id;
-        const RHIUsage entryState = mLastUsages[u.resource_id];
+
+        // beginPass() always clears every color/depth attachment on load (see VkRHIBackend::
+        // beginPass), so whatever this resource held before this frame is about to be fully
+        // discarded - treat the entry state as UNDEFINED rather than carrying over a stale
+        // layout from last frame's final usage (e.g. still-SAMPLED_TEXTURE from being read by
+        // the previous frame's last pass). A preserving transition into a cleared attachment
+        // let stale GPU-side compression metadata survive the clear on tile-based hardware,
+        // showing up as a flickering grid of corrupted blocks over geometry.
+        const bool isFreshClearedAttachment =
+          u.is_write && (u.usage & (RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_DEPTH_ATTACHMENT)) != 0;
+        const RHIUsage entryState = isFreshClearedAttachment ? RHI_USAGE_NONE : mLastUsages[u.resource_id];
         if (entryState == u.usage) continue;
         mBarriers.push_back({
           u.resource_id,
@@ -447,9 +457,12 @@ void RenderGraph::allocate() {
   assert(mBackend);
 
   std::vector<RHIUsage> firstUsageOf(mResources.size(), RHI_USAGE_NONE);
+  std::vector<RHIUsage> lastUsageOf(mResources.size(), RHI_USAGE_NONE);
   for (const auto& u : mUsages) {
     if (mPasses[u.pass_id].global_index == mResources[u.resource_id].first_pass)
       firstUsageOf[u.resource_id] = u.usage;
+    if (mPasses[u.pass_id].global_index == mResources[u.resource_id].last_pass)
+      lastUsageOf[u.resource_id] = u.usage;
   }
 
   for (u32 memType = 0; memType <= MAX_RHI_MEMORY_TYPE_INDEX; memType++) {
@@ -471,7 +484,7 @@ void RenderGraph::allocate() {
         if (mResources[a].last_pass < mResources[b].first_pass) {
           mBarriers.push_back({
             b,
-            RHI_USAGE_NONE,
+            static_cast<u32>(lastUsageOf[a]),
             static_cast<u32>(firstUsageOf[b]),
             mResources[a].last_pass,
             mResources[b].first_pass,
@@ -480,7 +493,7 @@ void RenderGraph::allocate() {
         } else if (mResources[b].last_pass < mResources[a].first_pass) {
           mBarriers.push_back({
             a,
-            RHI_USAGE_NONE,
+            static_cast<u32>(lastUsageOf[b]),
             static_cast<u32>(firstUsageOf[a]),
             mResources[b].last_pass,
             mResources[a].first_pass,
@@ -625,10 +638,12 @@ void RenderGraph::execute(void* cmdBuf) {
     }
 
     if (mProfilingEnabled) mBackend->writeTimestamp(cmdBuf, mQueryPool, queryBase + gi * 2, true);
+    mBackend->pushDebugLabel(cmdBuf, pass.name);
     mBackend->beginPass(cmdBuf, rhiType, colorAttachments, colorAttachmentCount, depthAttachment);
     RGResources res(*this);
     mExecutors[passId]->execute(res, cmdBuf);
     mBackend->endPass(cmdBuf);
+    mBackend->popDebugLabel(cmdBuf);
     if (mProfilingEnabled) mBackend->writeTimestamp(cmdBuf, mQueryPool, queryBase + gi * 2 + 1, false);
   }
 

@@ -15,6 +15,8 @@ struct MockBackend : IRHIBackend {
   void           emitBarrier(const RHIBarrierInfo&, void*)         override {}
   void           beginPass(void*, RHIPassType, void* const*, u32, void*) override {}
   void           endPass(void*)                                    override {}
+  void           pushDebugLabel(void*, const char*)                override {}
+  void           popDebugLabel(void*)                              override {}
   void*          createPipeline(const RHIPipelineDesc&)            override { return reinterpret_cast<void*>(0xDEAD); }
   void           destroyPipeline(void*)                            override {}
   void           bindPipeline(void*, void*)                        override {}

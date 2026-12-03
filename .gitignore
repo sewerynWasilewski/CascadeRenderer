@@ -1,6 +1,7 @@
 *.exe
 *.o
 build/
+build-xcode/
 .DS_Store
 
 # runtime artifacts

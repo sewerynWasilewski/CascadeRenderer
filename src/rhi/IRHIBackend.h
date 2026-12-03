@@ -36,6 +36,11 @@ struct IRHIBackend {
   // Pass framing - called by execute() around each pass executor. See issue #12.
   virtual void beginPass(void* cmdBuf, RHIPassType type, void* const* colorAttachments, u32 colorAttachmentCount, void* depthAttachment) = 0;
   virtual void endPass(void* cmdBuf) = 0;
+
+  // GPU debugger labels (Xcode GPU Frame Capture, RenderDoc, etc.) - no-ops if the backend
+  // has no debug-label extension loaded (e.g. release builds without validation layers).
+  virtual void pushDebugLabel(void* cmdBuf, const char* name) = 0;
+  virtual void popDebugLabel(void* cmdBuf) = 0;
   virtual void* createSampler(const RHISamplerDesc& desc) = 0;
   virtual void  destroySampler(void* handle) = 0;
 
