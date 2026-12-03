@@ -455,6 +455,43 @@ void RenderGraph::allocate() {
   for (u32 memType = 0; memType <= MAX_RHI_MEMORY_TYPE_INDEX; memType++) {
     const u32 numResources = static_cast<u32>(mResources.size());
 
+    // Aliasing hazards depend on the plan, not on whether the pool was reallocated. Emit
+    // them every frame: steady-state frames were previously left without these barriers,
+    // which shows up as flickering when a pass samples an aliased target.
+    for (u32 a = 0; a < numResources; a++) {
+      if (!isTransientInMemType(a, memType)) continue;
+
+      for (u32 b = a + 1; b < numResources; b++) {
+        if (!isTransientInMemType(b, memType)) continue;
+
+        const auto& ra = mResources[a].physical_range;
+        const auto& rb = mResources[b].physical_range;
+        if (ra.offset + ra.size <= rb.offset || rb.offset + rb.size <= ra.offset) continue;
+
+        if (mResources[a].last_pass < mResources[b].first_pass) {
+          mBarriers.push_back({
+            b,
+            RHI_USAGE_NONE,
+            static_cast<u32>(firstUsageOf[b]),
+            mResources[a].last_pass,
+            mResources[b].first_pass,
+            RHI_BARRIER_ALIASING
+          });
+        } else if (mResources[b].last_pass < mResources[a].first_pass) {
+          mBarriers.push_back({
+            a,
+            RHI_USAGE_NONE,
+            static_cast<u32>(firstUsageOf[a]),
+            mResources[b].last_pass,
+            mResources[a].first_pass,
+            RHI_BARRIER_ALIASING
+          });
+        } else {
+          assert(false && "overlap - plan() bug");
+        }
+      }
+    }
+
     if (!mShouldReallocate[memType]) {
       // Pool itself doesn't need resizing, but tryAcquire() in compile() may still have
       // missed the pool (frame-in-flight generation delay) for an individual resource
@@ -489,43 +526,7 @@ void RenderGraph::allocate() {
       mNeedsBind[i] = false;
     }
 
-    // Generate Aliasing Barriers
-
-    for (u32 a = 0; a < numResources; a++) {
-      if (!isTransientInMemType(a, memType)) continue;
-
-      for (u32 b = a + 1; b < numResources; b++) {
-        if (!isTransientInMemType(b, memType)) continue;
-
-        const auto& ra = mResources[a].physical_range;
-        const auto& rb = mResources[b].physical_range;
-        if (ra.offset + ra.size <= rb.offset || rb.offset + rb.size <= ra.offset) continue;
-
-        if (mResources[a].last_pass < mResources[b].first_pass){
-          mBarriers.push_back({
-            b,
-            RHI_USAGE_NONE,
-            static_cast<u32>(firstUsageOf[b]),
-            mResources[a].last_pass,
-            mResources[b].first_pass,
-            RHI_BARRIER_ALIASING
-          });
-        } else if (mResources[b].last_pass < mResources[a].first_pass) { 
-            mBarriers.push_back({
-            a,
-            RHI_USAGE_NONE,
-            static_cast<u32>(firstUsageOf[a]),
-            mResources[b].last_pass,
-            mResources[a].first_pass,
-            RHI_BARRIER_ALIASING
-          });
-        } else { 
-          assert(false && "overlap - plan() bug"); 
-        }
-      }
-    }
-
-  } 
+  }
 }
 
 u32 RenderGraph::beginProfiling(void* cmdBuf, u32 passCount) {

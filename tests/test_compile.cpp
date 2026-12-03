@@ -148,3 +148,51 @@ TEST_CASE("compile() twice without reset() does not leak GPU handles") {
   rg.destroy();   // pool flush destroys it
   CHECK(backend.destroyed == 1);
 }
+
+// ─── Aliasing barriers must be re-emitted every frame ───────────────────────
+// allocate() used to emit aliasing barriers only when the pool was reallocated.
+// Steady-state frames then had no barrier between two resources sharing memory,
+// which shows up as flickering when a pass samples the aliased target.
+
+TEST_CASE("aliasing barriers are emitted every frame, not only when reallocating") {
+  MockBackend backend;
+  RenderGraph rg;
+  rg.setBackend(&backend);
+
+  RGResourceHandle a = rg.createImage("a", RHI_MEMORY_GPU_ONLY, RHITextureDesc{64, 64, 1, 1, 1});
+  RGResourceHandle d = rg.createImage("d", RHI_MEMORY_GPU_ONLY, RHITextureDesc{64, 64, 1, 1, 1});
+  RGResourceHandle b = rg.createImage("b", RHI_MEMORY_GPU_ONLY, RHITextureDesc{64, 64, 1, 1, 1});
+
+  rg.addPass("AWrite", RG_PASS_RASTER,
+    [&](RenderGraph::PassBuilder& p) { a = p.write(a, RHI_USAGE_COLOR_ATTACHMENT); },
+    [](RGResources&, void*) {}
+  );
+  rg.addPass("ARead", RG_PASS_RASTER,
+    [&](RenderGraph::PassBuilder& p) {
+      p.read(a, RHI_USAGE_SAMPLED_TEXTURE);
+      d = p.write(d, RHI_USAGE_COLOR_ATTACHMENT);
+    },
+    [](RGResources&, void*) {}
+  );
+  rg.addPass("BWrite", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+    [&](RenderGraph::PassBuilder& p) {
+      p.read(d, RHI_USAGE_SAMPLED_TEXTURE);
+      b = p.write(b, RHI_USAGE_COLOR_ATTACHMENT);
+    },
+    [](RGResources&, void*) {}
+  );
+
+  auto aliasCount = [&]() {
+    u32 count = 0;
+    for (const auto& barrier : rg.barriers())
+      if (barrier.kind == RHI_BARRIER_ALIASING) count++;
+    return count;
+  };
+
+  rg.compile(); rg.plan(); rg.allocate();
+  CHECK(aliasCount() == 1);
+
+  // Same plan: the pool is not reallocated, but a and b still share memory.
+  rg.compile(); rg.plan(); rg.allocate();
+  CHECK(aliasCount() == 1);
+}
