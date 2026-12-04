@@ -5,15 +5,19 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <vector>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <string>
+#include <utility>
 
 #include <glm/gtc/matrix_transform.hpp>
 
 #include "rg/RenderGraph.h"
+#include "renderer/frame_constants.h"
 #include "renderer/model_loader.h"
 
 #include "app/debug_ui.h"
@@ -22,6 +26,65 @@
 #include <imgui.h>
 
 namespace {
+
+void printSceneStats(const char* path, const Scene& scene) {
+  printf("[model] %s\n", path);
+  printf("  meshes:   %u\n", static_cast<unsigned>(scene.meshes.size()));
+  printf("  vertices: %u\n", static_cast<unsigned>(scene.vertices.size()));
+  printf("  indices:  %u\n", static_cast<unsigned>(scene.indices.size()));
+  for (const Mesh& m : scene.meshes) {
+    printf("    '%s' firstIndex=%u indexCount=%u\n",
+           m.name.c_str(), static_cast<unsigned>(m.firstIndex),
+           static_cast<unsigned>(m.indexCount));
+  }
+}
+
+void frameCamera(Scene& scene) {
+  const SceneBounds bounds = computeSceneBounds(scene);
+  const float tanHalfFov = std::tan(glm::radians(scene.camera.fovY() * 0.5f));
+  const float distance   = bounds.radius / std::max(tanHalfFov, 1e-3f) * 1.5f;
+
+  scene.camera.setPosition(bounds.center + glm::vec3(0.0f, 0.0f, distance));
+  scene.camera.setRotation(-90.0f, 0.0f);
+}
+
+void drawScenePanel(Scene& scene, const char* modelPath) {
+  ImGui::Text("Scene: %s", modelPath ? modelPath : "(empty)");
+  ImGui::Text("Meshes: %u  Vertices: %u  Indices: %u",
+              static_cast<unsigned>(scene.meshes.size()),
+              static_cast<unsigned>(scene.vertices.size()),
+              static_cast<unsigned>(scene.indices.size()));
+
+  if (ImGui::Button("Frame model")) frameCamera(scene);
+
+  if (ImGui::CollapsingHeader("Camera", ImGuiTreeNodeFlags_DefaultOpen)) {
+    glm::vec3 position = scene.camera.position();
+    if (ImGui::DragFloat3("Position", &position.x, 0.05f)) scene.camera.setPosition(position);
+
+    float yaw   = scene.camera.yaw();
+    float pitch = scene.camera.pitch();
+    bool changed = ImGui::DragFloat("Yaw", &yaw, 0.5f);
+    changed |= ImGui::DragFloat("Pitch", &pitch, 0.5f);
+    if (changed) scene.camera.setRotation(yaw, pitch);
+
+    float fov = scene.camera.fovY();
+    if (ImGui::DragFloat("FOV", &fov, 0.1f, 1.0f, 179.0f))
+      scene.camera.setPerspective(fov, scene.camera.nearPlane(), scene.camera.farPlane());
+
+    ImGui::Text("Aspect: %.3f", scene.camera.aspect());
+  }
+
+  if (ImGui::CollapsingHeader("Directional light", ImGuiTreeNodeFlags_DefaultOpen)) {
+    glm::vec3 direction = scene.sun.direction;
+    if (ImGui::DragFloat3("Direction", &direction.x, 0.01f)) {
+      // Avoid a zero vector: directionToLight() normalizes it.
+      if (glm::dot(direction, direction) > 1e-8f) scene.sun.direction = direction;
+    }
+    ImGui::ColorEdit3("Color", &scene.sun.color.x);
+    ImGui::DragFloat("Intensity", &scene.sun.intensity, 0.01f, 0.0f, 100.0f);
+    ImGui::ColorEdit3("Ambient", &scene.ambient.x);
+  }
+}
 
 // One quad (4 vertices, CCW as seen from outside) per cube face, with a correct
 // per-face normal - dedicated vertices per face (24, not 8) so each face gets flat
@@ -83,45 +146,26 @@ void freePerFrameSets(IRHIBackend* backend, const std::vector<void*>& sets) {
   for (void* set : sets) backend->freeDescriptorSet(set);
 }
 
-struct GBufferPushConstants {
-  glm::mat4 mvp;
-  glm::mat4 model;
-};
-
-struct LightingPushConstants {
-  glm::mat4 invViewProj;
-  glm::vec4 lightDirToLight;
-  glm::vec4 lightColorIntensity;
-  glm::vec4 cameraPosition;
-  glm::vec4 ambient;
-};
-
-struct PresentPushConstants {
-  float exposure;
-  int   debugMode; // 0 = lit, 1 = albedo, 2 = normal, 3 = depth
-};
-
 } // namespace
 
 int main(int argc, char** argv) {
-  if (argc > 1) {
-    Scene scene;
-    const ModelLoadResult r = loadOBJ(argv[1], scene);
+  const char* modelPath = nullptr;
+  bool infoOnly = false;
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--info") == 0) infoOnly = true;
+    else if (!modelPath) modelPath = argv[i];
+  }
+
+  Scene scene;
+  if (modelPath) {
+    const ModelLoadResult r = loadOBJ(modelPath, scene);
     if (!r.ok) {
-      printf("[model] load failed: %s\n", r.error.c_str());
+      fprintf(stderr, "[model] load failed: %s\n", r.error.c_str());
       return 1;
     }
-    printf("[model] %s\n", argv[1]);
-    printf("  meshes:   %u\n", static_cast<unsigned>(r.meshCount));
-    printf("  vertices: %u\n", static_cast<unsigned>(r.vertexCount));
-    printf("  indices:  %u\n", static_cast<unsigned>(r.indexCount));
-    for (const Mesh& m : scene.meshes) {
-      printf("    '%s' firstIndex=%u indexCount=%u\n",
-             m.name.c_str(), static_cast<unsigned>(m.firstIndex),
-             static_cast<unsigned>(m.indexCount));
-    }
-    return 0;
+    printSceneStats(modelPath, scene);
   }
+  if (infoOnly) return 0;
 
   glfwInit();
   glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
@@ -142,13 +186,49 @@ int main(int argc, char** argv) {
     glfwGetFramebufferSize(window, &fbWidth, &fbHeight);
     renderer.createSwapChain(static_cast<void*>(surface), fbWidth, fbHeight);
 
+    scene.camera.setPerspective(60.0f, 0.1f, 100.0f);
+    scene.camera.setPosition({0.0f, 0.0f, 3.0f});
+    scene.camera.setRotation(-90.0f, 0.0f);
+    scene.camera.setAspect(static_cast<float>(fbWidth) / static_cast<float>(fbHeight));
+
     RenderGraph& rg = renderer.graph();
     IRHIBackend* backend = renderer.backend();
 
-    const std::array<Vertex, 24> vertices = cubeVertices();
-    const std::array<u32, 36>    indices  = cubeIndices();
-    void* vertexBuffer = uploadBuffer(backend, vertices.data(), sizeof(vertices), RHI_USAGE_VERTEX_BUFFER);
-    void* indexBuffer  = uploadBuffer(backend, indices.data(), sizeof(indices), RHI_USAGE_INDEX_BUFFER);
+    const std::array<Vertex, 24> cubeVerticesData = cubeVertices();
+    const std::array<u32, 36>    cubeIndicesData  = cubeIndices();
+
+    bool hasModel = false;
+    u32  uploadedIndexCount = 0;
+    void* vertexBuffer = nullptr;
+    void* indexBuffer  = nullptr;
+
+    // Re-uploads the GPU buffers for the current scene (or the default cube). Called at
+    // init and after endFrame() on a UI request, so the GPU is idle before old buffers die.
+    auto uploadSceneGeometry = [&](bool useScene) {
+      const void* vertexData = useScene ? static_cast<const void*>(scene.vertices.data())
+                                        : cubeVerticesData.data();
+      const u64 vertexBytes = useScene ? static_cast<u64>(scene.vertices.size() * sizeof(Vertex))
+                                       : static_cast<u64>(sizeof(cubeVerticesData));
+      const void* indexData = useScene ? static_cast<const void*>(scene.indices.data())
+                                       : cubeIndicesData.data();
+      const u64 indexBytes = useScene ? static_cast<u64>(scene.indices.size() * sizeof(u32))
+                                      : static_cast<u64>(sizeof(cubeIndicesData));
+      const u32 indexCount = useScene ? static_cast<u32>(scene.indices.size())
+                                      : static_cast<u32>(cubeIndicesData.size());
+
+      backend->waitIdle();
+      if (vertexBuffer) backend->destroyBuffer(vertexBuffer);
+      if (indexBuffer)  backend->destroyBuffer(indexBuffer);
+
+      vertexBuffer = uploadBuffer(backend, vertexData, vertexBytes, RHI_USAGE_VERTEX_BUFFER);
+      indexBuffer  = uploadBuffer(backend, indexData, indexBytes, RHI_USAGE_INDEX_BUFFER);
+      uploadedIndexCount = indexCount;
+      hasModel = useScene;
+    };
+
+    const bool initialHasModel = !scene.vertices.empty() && !scene.indices.empty();
+    uploadSceneGeometry(initialHasModel);
+    if (initialHasModel) frameCamera(scene);
 
     const RHIVertexAttribute cubeAttributes[3] = {
       { 0, offsetof(Vertex, position), RHI_VERTEX_FLOAT3 },
@@ -164,7 +244,7 @@ int main(int argc, char** argv) {
     gbufferPipelineDesc.colorFormats[1]       = RHI_FORMAT_RGBA16_FLOAT; // normal - needs negative components, UNORM would clamp them
     gbufferPipelineDesc.colorAttachmentCount  = 2;
     gbufferPipelineDesc.depthFormat           = RHI_FORMAT_D32_FLOAT;
-    gbufferPipelineDesc.pushConstantSize      = sizeof(GBufferPushConstants);
+    gbufferPipelineDesc.pushConstantSize      = sizeof(GbufferPC);
     gbufferPipelineDesc.vertexAttributes      = cubeAttributes;
     gbufferPipelineDesc.vertexAttributeCount  = 3;
     gbufferPipelineDesc.vertexStride          = sizeof(Vertex);
@@ -183,7 +263,7 @@ int main(int argc, char** argv) {
     lightingPipelineDesc.fragmentShaderPath   = SHADER_DIR "/lighting.frag.spv";
     lightingPipelineDesc.colorFormats[0]      = RHI_FORMAT_RGBA16_FLOAT;
     lightingPipelineDesc.colorAttachmentCount = 1;
-    lightingPipelineDesc.pushConstantSize     = sizeof(LightingPushConstants);
+    lightingPipelineDesc.pushConstantSize     = sizeof(LightingPC);
     lightingPipelineDesc.pushConstantStages   = RHI_SHADER_STAGE_FRAGMENT;
     lightingPipelineDesc.descriptorSetLayout  = lightingSetLayout;
     lightingPipelineDesc.cullMode             = RHI_CULL_NONE;
@@ -210,7 +290,7 @@ int main(int argc, char** argv) {
     presentPipelineDesc.fragmentShaderPath   = SHADER_DIR "/present.frag.spv";
     presentPipelineDesc.colorFormats[0]      = RHI_FORMAT_BGRA8_SRGB; // matches chooseSwapSurfaceFormat()'s preferred format
     presentPipelineDesc.colorAttachmentCount = 1;
-    presentPipelineDesc.pushConstantSize     = sizeof(PresentPushConstants);
+    presentPipelineDesc.pushConstantSize     = sizeof(PresentPC);
     presentPipelineDesc.pushConstantStages   = RHI_SHADER_STAGE_FRAGMENT;
     presentPipelineDesc.descriptorSetLayout  = presentSetLayout;
     presentPipelineDesc.cullMode             = RHI_CULL_NONE;
@@ -269,15 +349,6 @@ int main(int argc, char** argv) {
     void* compositePipeline = backend->createPipeline(compositePipelineDesc);
     std::vector<void*> compositeSets = allocatePerFrameSets(backend, compositeSetLayout, framesInFlight);
 
-    PerspectiveCamera camera(60.0f, static_cast<float>(fbWidth) / static_cast<float>(fbHeight), 0.1f, 100.0f);
-    camera.setPosition({0.0f, 0.0f, 3.0f});
-    camera.setRotation(-90.0f, 0.0f);
-
-    // Single hardcoded directional light.
-    const glm::vec4 kLightDirToLight     = glm::vec4(glm::normalize(glm::vec3(0.4f, 1.0f, 0.3f)), 0.0f);
-    const glm::vec4 kLightColorIntensity = glm::vec4(1.0f, 0.95f, 0.85f, 3.0f);
-    const glm::vec4 kAmbient             = glm::vec4(0.03f, 0.03f, 0.05f, 1.0f);
-
     initDebugUI(renderer, window);
     rg.setProfilingEnabled(true);
 
@@ -286,12 +357,23 @@ int main(int argc, char** argv) {
     GpuHistory gpuHistory;
     bool requestGraphDump = false;
 
+    std::string currentModelPath = modelPath ? modelPath : "";
+    char        modelPathInput[512] = {};
+    std::snprintf(modelPathInput, sizeof(modelPathInput), "%s", currentModelPath.c_str());
+    std::string loadError;
+    bool loadRequested = false;
+    bool cubeRequested = false;
+
     uint64_t frameCount = 0;
     double lastTime = glfwGetTime();
     float rotationAngle = 0.0f;
 
     while (!glfwWindowShouldClose(window)) {
       glfwPollEvents();
+
+      glfwGetFramebufferSize(window, &fbWidth, &fbHeight);
+      if (fbWidth > 0 && fbHeight > 0)
+        scene.camera.setAspect(static_cast<float>(fbWidth) / static_cast<float>(fbHeight));
 
       // Clamp dt so a stall (window resize, a debugger break) advances the rotation by a
       // bounded step instead of snapping to wherever wall-clock time now is.
@@ -306,9 +388,11 @@ int main(int argc, char** argv) {
       {
         void* cmdBuf = renderer.getCurrentCommandBuffer();
         glm::mat4 model = glm::mat4(1.0f);
-        model = glm::translate(model, glm::vec3(1.0, 0.5f, 0.0f));
-        model = glm::rotate(model, rotationAngle, glm::vec3(0.3f, 1.0f, 0.0f));
-        glm::mat4 mvp = camera.viewProjection() * model;
+        if (!hasModel) {
+          model = glm::translate(model, glm::vec3(1.0, 0.5f, 0.0f));
+          model = glm::rotate(model, rotationAngle, glm::vec3(0.3f, 1.0f, 0.0f));
+        }
+        glm::mat4 mvp = scene.camera.viewProjection() * model;
 
         // initialUsage=COLOR_ATTACHMENT: beginFrame() already transitioned this image there,
         // so RenderGraph's own entry barrier for "Present"'s write below becomes a no-op.
@@ -343,7 +427,7 @@ int main(int argc, char** argv) {
           RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1,
                          RHI_FORMAT_RGBA16_FLOAT, RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
 
-        rg.addPass("GBuffer", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+        rg.addPass("GBuffer", RG_PASS_RASTER,
           [&](RenderGraph::PassBuilder& b) {
             gAlbedo = b.write(gAlbedo, RHI_USAGE_COLOR_ATTACHMENT);
             gNormal = b.write(gNormal, RHI_USAGE_COLOR_ATTACHMENT);
@@ -353,13 +437,22 @@ int main(int argc, char** argv) {
             backend->bindPipeline(cmd, gbufferPipeline);
             backend->bindVertexBuffer(cmd, vertexBuffer, 0);
             backend->bindIndexBuffer(cmd, indexBuffer, 0);
-            GBufferPushConstants pc{ mvp, model };
-            backend->pushConstants(cmd, gbufferPipeline, RHI_SHADER_STAGE_VERTEX, 0, sizeof(pc), &pc);
-            backend->drawIndexed(cmd, static_cast<u32>(indices.size()), 1, 0, 0, 0);
+
+            if (hasModel) {
+              for (const MeshDraw& draw : buildMeshDraws(scene)) {
+                GbufferPC pc{ draw.mvp, draw.model };
+                backend->pushConstants(cmd, gbufferPipeline, RHI_SHADER_STAGE_VERTEX, 0, sizeof(pc), &pc);
+                backend->drawIndexed(cmd, draw.indexCount, 1, draw.firstIndex, 0, 0);
+              }
+            } else {
+              GbufferPC pc{ mvp, model };
+              backend->pushConstants(cmd, gbufferPipeline, RHI_SHADER_STAGE_VERTEX, 0, sizeof(pc), &pc);
+              backend->drawIndexed(cmd, uploadedIndexCount, 1, 0, 0, 0);
+            }
           }
         );
 
-        rg.addPass("Lighting", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+        rg.addPass("Lighting", RG_PASS_RASTER,
           [&](RenderGraph::PassBuilder& b) {
             gAlbedo   = b.read(gAlbedo,  RHI_USAGE_SAMPLED_TEXTURE);
             gNormal   = b.read(gNormal,  RHI_USAGE_SAMPLED_TEXTURE);
@@ -378,19 +471,13 @@ int main(int argc, char** argv) {
             backend->bindPipeline(cmd, lightingPipeline);
             backend->bindDescriptorSet(cmd, lightingPipeline, 0, lightingSet);
 
-            LightingPushConstants pc{
-              glm::inverse(camera.viewProjection()),
-              kLightDirToLight,
-              kLightColorIntensity,
-              glm::vec4(camera.position(), 1.0f),
-              kAmbient,
-            };
+            LightingPC pc = makeLightingConstants(scene);
             backend->pushConstants(cmd, lightingPipeline, RHI_SHADER_STAGE_FRAGMENT, 0, sizeof(pc), &pc);
             backend->draw(cmd, 3, 1, 0, 0);
           }
         );
 
-        rg.addPass("BloomExtract", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+        rg.addPass("BloomExtract", RG_PASS_RASTER,
           [&](RenderGraph::PassBuilder& b) {
             hdrColor    = b.read(hdrColor, RHI_USAGE_SAMPLED_TEXTURE);
             bloomBright = b.write(bloomBright, RHI_USAGE_COLOR_ATTACHMENT);
@@ -406,7 +493,7 @@ int main(int argc, char** argv) {
           }
         );
 
-        rg.addPass("BloomBlur", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+        rg.addPass("BloomBlur", RG_PASS_RASTER,
           [&](RenderGraph::PassBuilder& b) {
             bloomBright = b.read(bloomBright, RHI_USAGE_SAMPLED_TEXTURE);
             bloomBlur   = b.write(bloomBlur, RHI_USAGE_COLOR_ATTACHMENT);
@@ -422,7 +509,7 @@ int main(int argc, char** argv) {
           }
         );
 
-        rg.addPass("Composite", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+        rg.addPass("Composite", RG_PASS_RASTER,
           [&](RenderGraph::PassBuilder& b) {
             hdrColor  = b.read(hdrColor, RHI_USAGE_SAMPLED_TEXTURE);
             bloomBlur = b.read(bloomBlur, RHI_USAGE_SAMPLED_TEXTURE);
@@ -473,7 +560,7 @@ int main(int argc, char** argv) {
             backend->bindPipeline(cmd, presentPipeline);
             backend->bindDescriptorSet(cmd, presentPipeline, 0, presentSet);
 
-            PresentPushConstants pc{ 1.0f, debugViewMode };
+            PresentPC pc = makePresentConstants(1.0f, debugViewMode);
             backend->pushConstants(cmd, presentPipeline, RHI_SHADER_STAGE_FRAGMENT, 0, sizeof(pc), &pc);
             backend->draw(cmd, 3, 1, 0, 0);
           }
@@ -495,7 +582,6 @@ int main(int argc, char** argv) {
       ImGui::Begin("Cascade Renderer Debug");
       ImGui::Text("FPS: %.1f", ImGui::GetIO().Framerate);
       ImGui::Text("Frame: %llu", frameCount++);
-
       ImGui::Combo("View", &debugViewMode, kDebugViewModes, IM_ARRAYSIZE(kDebugViewModes));
 
       ImGui::Separator();
@@ -508,13 +594,62 @@ int main(int argc, char** argv) {
       ImGui::Text("Memory");
       if (ImGui::Button("Dump graph.json")) requestGraphDump = true;
       renderMemoryGraph(rg);
-
       ImGui::End();
+
+      ImGui::Begin("Scene Control Panel");
+      ImGui::InputText("OBJ path", modelPathInput, sizeof(modelPathInput));
+      if (ImGui::Button("Load model")) loadRequested = true;
+      ImGui::SameLine();
+      if (ImGui::Button("Default cube")) cubeRequested = true;
+      if (!loadError.empty())
+        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%s", loadError.c_str());
+      ImGui::Separator();
+      drawScenePanel(scene, currentModelPath.c_str());
+      ImGui::End();
+
       renderDebugUI(renderer);
 
       rg.reset();
 
       renderer.endFrame();
+
+      // Buffer swaps happen after submission so the GPU is no longer reading the old ones.
+      if (loadRequested || cubeRequested) {
+        if (cubeRequested) {
+          const float aspect = scene.camera.aspect();
+          const float fov    = scene.camera.fovY();
+          const float nearP  = scene.camera.nearPlane();
+          const float farP   = scene.camera.farPlane();
+
+          scene = Scene{};
+          scene.camera.setAspect(aspect);
+          scene.camera.setPerspective(fov, nearP, farP);
+          scene.camera.setPosition({0.0f, 0.0f, 3.0f});
+          scene.camera.setRotation(-90.0f, 0.0f);
+
+          currentModelPath.clear();
+          loadError.clear();
+          uploadSceneGeometry(false);
+        } else {
+          Scene loaded;
+          const ModelLoadResult r = loadOBJ(modelPathInput, loaded);
+          if (!r.ok) {
+            loadError = r.error;
+          } else {
+            loaded.camera.setAspect(scene.camera.aspect());
+            loaded.camera.setPerspective(scene.camera.fovY(), scene.camera.nearPlane(), scene.camera.farPlane());
+            frameCamera(loaded);
+
+            scene = std::move(loaded);
+            currentModelPath = modelPathInput;
+            loadError.clear();
+            uploadSceneGeometry(true);
+            printSceneStats(currentModelPath.c_str(), scene);
+          }
+        }
+        loadRequested = false;
+        cubeRequested = false;
+      }
     }
 
     rg.dumpJSON("graph.json");
@@ -548,8 +683,8 @@ int main(int argc, char** argv) {
 
     backend->destroyPipeline(gbufferPipeline);
 
-    backend->destroyBuffer(vertexBuffer);
-    backend->destroyBuffer(indexBuffer);
+    if (vertexBuffer) backend->destroyBuffer(vertexBuffer);
+    if (indexBuffer)  backend->destroyBuffer(indexBuffer);
 
     shutdownDebugUI();
     }

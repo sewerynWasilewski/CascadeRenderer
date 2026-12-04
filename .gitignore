@@ -1,4 +1,9 @@
 *.exe
 *.o
 build/
+build-xcode/
 .DS_Store
+
+# runtime artifacts
+graph.json
+imgui.ini

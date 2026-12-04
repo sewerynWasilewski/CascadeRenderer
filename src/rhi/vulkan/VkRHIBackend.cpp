@@ -149,6 +149,20 @@ static void DestroyDebugUtilsMessengerEXT(VkInstance instance, VkDebugUtilsMesse
   }
 }
 
+static void CmdBeginDebugUtilsLabelEXT(VkInstance instance, VkCommandBuffer cmdBuf, const char* name) {
+  auto func = (PFN_vkCmdBeginDebugUtilsLabelEXT)vkGetInstanceProcAddr(instance, "vkCmdBeginDebugUtilsLabelEXT");
+  if (func == nullptr) return;
+  VkDebugUtilsLabelEXT label{};
+  label.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT;
+  label.pLabelName = name;
+  func(cmdBuf, &label);
+}
+
+static void CmdEndDebugUtilsLabelEXT(VkInstance instance, VkCommandBuffer cmdBuf) {
+  auto func = (PFN_vkCmdEndDebugUtilsLabelEXT)vkGetInstanceProcAddr(instance, "vkCmdEndDebugUtilsLabelEXT");
+  if (func != nullptr) func(cmdBuf);
+}
+
 static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
   VkDebugUtilsMessageSeverityFlagBitsEXT messageSeverity,
   VkDebugUtilsMessageTypeFlagsEXT messageType,
@@ -343,11 +357,21 @@ void VkRHIBackend::createInstance() {
   createInfo.ppEnabledExtensionNames = extensions.data();
 
   VkDebugUtilsMessengerCreateInfoEXT debugCreateInfo{};
+  VkValidationFeatureEnableEXT enabledValidationFeatures[] = {
+    VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+  };
+  VkValidationFeaturesEXT validationFeatures{};
   if (enableValidationLayers) {
     createInfo.enabledLayerCount = static_cast<uint32_t>(validationLayers.size());
     createInfo.ppEnabledLayerNames = validationLayers.data();
     populateDebugMessengerCreateInfo(debugCreateInfo);
-    createInfo.pNext = &debugCreateInfo;
+
+    validationFeatures.sType = VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT;
+    validationFeatures.enabledValidationFeatureCount = static_cast<uint32_t>(sizeof(enabledValidationFeatures) / sizeof(enabledValidationFeatures[0]));
+    validationFeatures.pEnabledValidationFeatures = enabledValidationFeatures;
+    validationFeatures.pNext = &debugCreateInfo;
+
+    createInfo.pNext = &validationFeatures;
   } else {
     createInfo.enabledLayerCount = 0;
     createInfo.pNext = nullptr;
@@ -1075,6 +1099,16 @@ void VkRHIBackend::endPass(void* cmdBuf) {
     vkCmdEndRendering(commandBuffer);
     m_InRendering = false;
   }
+}
+
+void VkRHIBackend::pushDebugLabel(void* cmdBuf, const char* name) {
+  if (!enableValidationLayers) return;
+  CmdBeginDebugUtilsLabelEXT(mInstance, static_cast<VkCommandBuffer>(cmdBuf), name);
+}
+
+void VkRHIBackend::popDebugLabel(void* cmdBuf) {
+  if (!enableValidationLayers) return;
+  CmdEndDebugUtilsLabelEXT(mInstance, static_cast<VkCommandBuffer>(cmdBuf));
 }
 
 void* VkRHIBackend::createPipeline(const RHIPipelineDesc& desc) {
