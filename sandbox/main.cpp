@@ -44,6 +44,8 @@ void frameCamera(Scene& scene) {
   const float tanHalfFov = std::tan(glm::radians(scene.camera.fovY() * 0.5f));
   const float distance   = bounds.radius / std::max(tanHalfFov, 1e-3f) * 1.5f;
 
+  // OBJ units vary (Sponza is ~3700 wide), so a fixed far plane can clip the whole model.
+  scene.camera.setPerspective(scene.camera.fovY(), bounds.radius * 1e-3f, distance + bounds.radius * 2.0f);
   scene.camera.setPosition(bounds.center + glm::vec3(0.0f, 0.0f, distance));
   scene.camera.setRotation(-90.0f, 0.0f);
 }
