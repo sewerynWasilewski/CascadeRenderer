@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -19,6 +20,7 @@
 #include "rg/RenderGraph.h"
 #include "renderer/frame_constants.h"
 #include "renderer/model_loader.h"
+#include "renderer/model_registry.h"
 
 #include "app/debug_ui.h"
 #include "app/gpu_profiler_ui.h"
@@ -39,52 +41,97 @@ void printSceneStats(const char* path, const Scene& scene) {
   }
 }
 
-void frameCamera(Scene& scene) {
-  const SceneBounds bounds = computeSceneBounds(scene);
-  const float tanHalfFov = std::tan(glm::radians(scene.camera.fovY() * 0.5f));
+// Conservative world-space scale for a bounding sphere under a (possibly non-uniform) transform:
+// the longest of the transform's basis vectors.
+float maxBasisVectorLength(const glm::mat4& m) {
+  const float lx = glm::length(glm::vec3(m[0]));
+  const float ly = glm::length(glm::vec3(m[1]));
+  const float lz = glm::length(glm::vec3(m[2]));
+  return std::max({ lx, ly, lz });
+}
+
+SceneBounds computeWorldBounds(const World& world, const ModelRegistry& registry) {
+  glm::vec3 lo(std::numeric_limits<float>::max());
+  glm::vec3 hi(std::numeric_limits<float>::lowest());
+  bool any = false;
+
+  for (const ModelInstance& instance : world.instances) {
+    const ModelAsset* asset = registry.find(instance.handle);
+    if (!asset) continue;
+
+    const glm::vec3 center = glm::vec3(instance.transform * glm::vec4(asset->bounds.center, 1.0f));
+    const float radius = asset->bounds.radius * maxBasisVectorLength(instance.transform);
+    lo = glm::min(lo, center - glm::vec3(radius));
+    hi = glm::max(hi, center + glm::vec3(radius));
+    any = true;
+  }
+
+  if (!any) return SceneBounds{};
+
+  SceneBounds bounds;
+  bounds.center = (lo + hi) * 0.5f;
+  bounds.radius = glm::length(hi - lo) * 0.5f;
+  if (bounds.radius < 1e-4f) bounds.radius = 1e-4f;
+  return bounds;
+}
+
+void frameCamera(World& world, const ModelRegistry& registry) {
+  const SceneBounds bounds = computeWorldBounds(world, registry);
+  const float tanHalfFov = std::tan(glm::radians(world.camera.fovY() * 0.5f));
   const float distance   = bounds.radius / std::max(tanHalfFov, 1e-3f) * 1.5f;
 
   // OBJ units vary (Sponza is ~3700 wide), so a fixed far plane can clip the whole model.
-  scene.camera.setPerspective(scene.camera.fovY(), bounds.radius * 1e-3f, distance + bounds.radius * 2.0f);
-  scene.camera.setPosition(bounds.center + glm::vec3(0.0f, 0.0f, distance));
-  scene.camera.setRotation(-90.0f, 0.0f);
+  world.camera.setPerspective(world.camera.fovY(), bounds.radius * 1e-3f, distance + bounds.radius * 2.0f);
+  world.camera.setPosition(bounds.center + glm::vec3(0.0f, 0.0f, distance));
+  world.camera.setRotation(-90.0f, 0.0f);
 }
 
-void drawScenePanel(Scene& scene, const char* modelPath) {
-  ImGui::Text("Scene: %s", modelPath ? modelPath : "(empty)");
-  ImGui::Text("Meshes: %u  Vertices: %u  Indices: %u",
-              static_cast<unsigned>(scene.meshes.size()),
-              static_cast<unsigned>(scene.vertices.size()),
-              static_cast<unsigned>(scene.indices.size()));
+void drawScenePanel(World& world, ModelRegistry& registry, std::vector<ModelHandle>& removeRequested) {
+  ImGui::Text("Models: %u", static_cast<unsigned>(world.instances.size()));
+  if (ImGui::Button("Frame scene")) frameCamera(world, registry);
 
-  if (ImGui::Button("Frame model")) frameCamera(scene);
+  ImGui::Separator();
+  for (size_t i = 0; i < world.instances.size(); ++i) {
+    const ModelInstance& instance = world.instances[i];
+    const ModelAsset* asset = registry.find(instance.handle);
+
+    ImGui::PushID(static_cast<int>(i));
+    ImGui::Text("%s", asset && !asset->sourcePath.empty() ? asset->sourcePath.c_str() : "(cube)");
+    if (asset) {
+      ImGui::SameLine();
+      ImGui::TextDisabled("verts=%u tris=%u", asset->vertexCount, asset->indexCount / 3);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Remove")) removeRequested.push_back(instance.handle);
+    ImGui::PopID();
+  }
 
   if (ImGui::CollapsingHeader("Camera", ImGuiTreeNodeFlags_DefaultOpen)) {
-    glm::vec3 position = scene.camera.position();
-    if (ImGui::DragFloat3("Position", &position.x, 0.05f)) scene.camera.setPosition(position);
+    glm::vec3 position = world.camera.position();
+    if (ImGui::DragFloat3("Position", &position.x, 0.05f)) world.camera.setPosition(position);
 
-    float yaw   = scene.camera.yaw();
-    float pitch = scene.camera.pitch();
+    float yaw   = world.camera.yaw();
+    float pitch = world.camera.pitch();
     bool changed = ImGui::DragFloat("Yaw", &yaw, 0.5f);
     changed |= ImGui::DragFloat("Pitch", &pitch, 0.5f);
-    if (changed) scene.camera.setRotation(yaw, pitch);
+    if (changed) world.camera.setRotation(yaw, pitch);
 
-    float fov = scene.camera.fovY();
+    float fov = world.camera.fovY();
     if (ImGui::DragFloat("FOV", &fov, 0.1f, 1.0f, 179.0f))
-      scene.camera.setPerspective(fov, scene.camera.nearPlane(), scene.camera.farPlane());
+      world.camera.setPerspective(fov, world.camera.nearPlane(), world.camera.farPlane());
 
-    ImGui::Text("Aspect: %.3f", scene.camera.aspect());
+    ImGui::Text("Aspect: %.3f", world.camera.aspect());
   }
 
   if (ImGui::CollapsingHeader("Directional light", ImGuiTreeNodeFlags_DefaultOpen)) {
-    glm::vec3 direction = scene.sun.direction;
+    glm::vec3 direction = world.sun.direction;
     if (ImGui::DragFloat3("Direction", &direction.x, 0.01f)) {
       // Avoid a zero vector: directionToLight() normalizes it.
-      if (glm::dot(direction, direction) > 1e-8f) scene.sun.direction = direction;
+      if (glm::dot(direction, direction) > 1e-8f) world.sun.direction = direction;
     }
-    ImGui::ColorEdit3("Color", &scene.sun.color.x);
-    ImGui::DragFloat("Intensity", &scene.sun.intensity, 0.01f, 0.0f, 100.0f);
-    ImGui::ColorEdit3("Ambient", &scene.ambient.x);
+    ImGui::ColorEdit3("Color", &world.sun.color.x);
+    ImGui::DragFloat("Intensity", &world.sun.intensity, 0.01f, 0.0f, 100.0f);
+    ImGui::ColorEdit3("Ambient", &world.ambient.x);
   }
 }
 
@@ -123,18 +170,20 @@ std::array<u32, 36> cubeIndices() {
   return idx;
 }
 
-// Uploads via map()+memcpy() on host-visible memory - no staging buffer, see issue #14.
-void* uploadBuffer(IRHIBackend* backend, const void* data, u64 size, u32 usage) {
-  void* buffer = backend->createBuffer(RHIBufferDesc{ size, usage });
-  const RHIMemoryRequirements req = backend->getMemoryRequirements(buffer, RHI_RESOURCE_BUFFER);
-  const RHIMemoryBlock block = backend->allocatePool(req.size, RHI_MEMORY_CPU_TO_GPU);
-  backend->bindMemory(buffer, RHI_RESOURCE_BUFFER, block, 0);
+Scene makeCubeScene() {
+  const std::array<Vertex, 24> verts = cubeVertices();
+  const std::array<u32, 36>    idx   = cubeIndices();
 
-  void* mapped = backend->map(block);
-  std::memcpy(mapped, data, size);
-  backend->unmap(block);
+  Scene scene;
+  scene.vertices.assign(verts.begin(), verts.end());
+  scene.indices.assign(idx.begin(), idx.end());
 
-  return buffer;
+  Mesh mesh;
+  mesh.name       = "cube";
+  mesh.firstIndex = 0;
+  mesh.indexCount = static_cast<u32>(idx.size());
+  scene.meshes.push_back(mesh);
+  return scene;
 }
 
 // One descriptor set per frame-in-flight slot - see lightingSets/presentSets below.
@@ -158,14 +207,14 @@ int main(int argc, char** argv) {
     else if (!modelPath) modelPath = argv[i];
   }
 
-  Scene scene;
+  Scene initialModel;
   if (modelPath) {
-    const ModelLoadResult r = loadOBJ(modelPath, scene);
+    const ModelLoadResult r = loadOBJ(modelPath, initialModel);
     if (!r.ok) {
       fprintf(stderr, "[model] load failed: %s\n", r.error.c_str());
       return 1;
     }
-    printSceneStats(modelPath, scene);
+    printSceneStats(modelPath, initialModel);
   }
   if (infoOnly) return 0;
 
@@ -188,49 +237,24 @@ int main(int argc, char** argv) {
     glfwGetFramebufferSize(window, &fbWidth, &fbHeight);
     renderer.createSwapChain(static_cast<void*>(surface), fbWidth, fbHeight);
 
-    scene.camera.setPerspective(60.0f, 0.1f, 100.0f);
-    scene.camera.setPosition({0.0f, 0.0f, 3.0f});
-    scene.camera.setRotation(-90.0f, 0.0f);
-    scene.camera.setAspect(static_cast<float>(fbWidth) / static_cast<float>(fbHeight));
-
     RenderGraph& rg = renderer.graph();
     IRHIBackend* backend = renderer.backend();
 
-    const std::array<Vertex, 24> cubeVerticesData = cubeVertices();
-    const std::array<u32, 36>    cubeIndicesData  = cubeIndices();
+    World world;
+    world.camera.setPerspective(60.0f, 0.1f, 100.0f);
+    world.camera.setPosition({0.0f, 0.0f, 3.0f});
+    world.camera.setRotation(-90.0f, 0.0f);
+    world.camera.setAspect(static_cast<float>(fbWidth) / static_cast<float>(fbHeight));
 
-    bool hasModel = false;
-    u32  uploadedIndexCount = 0;
-    void* vertexBuffer = nullptr;
-    void* indexBuffer  = nullptr;
-
-    // Re-uploads the GPU buffers for the current scene (or the default cube). Called at
-    // init and after endFrame() on a UI request, so the GPU is idle before old buffers die.
-    auto uploadSceneGeometry = [&](bool useScene) {
-      const void* vertexData = useScene ? static_cast<const void*>(scene.vertices.data())
-                                        : cubeVerticesData.data();
-      const u64 vertexBytes = useScene ? static_cast<u64>(scene.vertices.size() * sizeof(Vertex))
-                                       : static_cast<u64>(sizeof(cubeVerticesData));
-      const void* indexData = useScene ? static_cast<const void*>(scene.indices.data())
-                                       : cubeIndicesData.data();
-      const u64 indexBytes = useScene ? static_cast<u64>(scene.indices.size() * sizeof(u32))
-                                      : static_cast<u64>(sizeof(cubeIndicesData));
-      const u32 indexCount = useScene ? static_cast<u32>(scene.indices.size())
-                                      : static_cast<u32>(cubeIndicesData.size());
-
-      backend->waitIdle();
-      if (vertexBuffer) backend->destroyBuffer(vertexBuffer);
-      if (indexBuffer)  backend->destroyBuffer(indexBuffer);
-
-      vertexBuffer = uploadBuffer(backend, vertexData, vertexBytes, RHI_USAGE_VERTEX_BUFFER);
-      indexBuffer  = uploadBuffer(backend, indexData, indexBytes, RHI_USAGE_INDEX_BUFFER);
-      uploadedIndexCount = indexCount;
-      hasModel = useScene;
-    };
-
-    const bool initialHasModel = !scene.vertices.empty() && !scene.indices.empty();
-    uploadSceneGeometry(initialHasModel);
-    if (initialHasModel) frameCamera(scene);
+    ModelRegistry registry;
+    if (modelPath) {
+      const ModelHandle handle = registry.add(backend, modelPath, std::move(initialModel));
+      world.instances.push_back(ModelInstance{ handle, glm::mat4(1.0f), false });
+      frameCamera(world, registry);
+    } else {
+      const ModelHandle handle = registry.add(backend, "", makeCubeScene());
+      world.instances.push_back(ModelInstance{ handle, glm::mat4(1.0f), true });
+    }
 
     const RHIVertexAttribute cubeAttributes[3] = {
       { 0, offsetof(Vertex, position), RHI_VERTEX_FLOAT3 },
@@ -365,6 +389,7 @@ int main(int argc, char** argv) {
     std::string loadError;
     bool loadRequested = false;
     bool cubeRequested = false;
+    std::vector<ModelHandle> removeRequested;
 
     uint64_t frameCount = 0;
     double lastTime = glfwGetTime();
@@ -375,7 +400,7 @@ int main(int argc, char** argv) {
 
       glfwGetFramebufferSize(window, &fbWidth, &fbHeight);
       if (fbWidth > 0 && fbHeight > 0)
-        scene.camera.setAspect(static_cast<float>(fbWidth) / static_cast<float>(fbHeight));
+        world.camera.setAspect(static_cast<float>(fbWidth) / static_cast<float>(fbHeight));
 
       // Clamp dt so a stall (window resize, a debugger break) advances the rotation by a
       // bounded step instead of snapping to wherever wall-clock time now is.
@@ -384,17 +409,17 @@ int main(int argc, char** argv) {
       lastTime = currentTime;
       rotationAngle += dt;
 
+      for (ModelInstance& instance : world.instances) {
+        if (!instance.animated) continue;
+        instance.transform = glm::translate(glm::mat4(1.0f), glm::vec3(1.0f, 0.5f, 0.0f)) *
+                              glm::rotate(glm::mat4(1.0f), rotationAngle, glm::vec3(0.3f, 1.0f, 0.0f));
+      }
+
       renderer.beginFrame();
 
       float cpuRecordMs = 0.0f;
       {
         void* cmdBuf = renderer.getCurrentCommandBuffer();
-        glm::mat4 model = glm::mat4(1.0f);
-        if (!hasModel) {
-          model = glm::translate(model, glm::vec3(1.0, 0.5f, 0.0f));
-          model = glm::rotate(model, rotationAngle, glm::vec3(0.3f, 1.0f, 0.0f));
-        }
-        glm::mat4 mvp = scene.camera.viewProjection() * model;
 
         // initialUsage=COLOR_ATTACHMENT: beginFrame() already transitioned this image there,
         // so RenderGraph's own entry barrier for "Present"'s write below becomes a no-op.
@@ -437,19 +462,27 @@ int main(int argc, char** argv) {
           },
           [&](RGResources&, void* cmd) {
             backend->bindPipeline(cmd, gbufferPipeline);
-            backend->bindVertexBuffer(cmd, vertexBuffer, 0);
-            backend->bindIndexBuffer(cmd, indexBuffer, 0);
 
-            if (hasModel) {
-              for (const MeshDraw& draw : buildMeshDraws(scene)) {
-                GbufferPC pc{ draw.mvp, draw.model };
+            const glm::mat4 viewProjection = world.camera.viewProjection();
+            const Frustum   frustum        = extractFrustum(viewProjection);
+
+            for (const ModelInstance& instance : world.instances) {
+              const ModelAsset* asset = registry.find(instance.handle);
+              if (!asset) continue;
+
+              const glm::vec3 worldCenter = glm::vec3(instance.transform * glm::vec4(asset->bounds.center, 1.0f));
+              const float     worldRadius = asset->bounds.radius * maxBasisVectorLength(instance.transform);
+              if (!frustumContainsSphere(frustum, worldCenter, worldRadius)) continue;
+
+              backend->bindVertexBuffer(cmd, asset->vertexBuffer, 0);
+              backend->bindIndexBuffer(cmd, asset->indexBuffer, 0);
+
+              for (const Mesh& mesh : asset->submeshes) {
+                const glm::mat4 model = instance.transform * mesh.transform;
+                GbufferPC pc{ viewProjection * model, model };
                 backend->pushConstants(cmd, gbufferPipeline, RHI_SHADER_STAGE_VERTEX, 0, sizeof(pc), &pc);
-                backend->drawIndexed(cmd, draw.indexCount, 1, draw.firstIndex, 0, 0);
+                backend->drawIndexed(cmd, mesh.indexCount, 1, mesh.firstIndex, 0, 0);
               }
-            } else {
-              GbufferPC pc{ mvp, model };
-              backend->pushConstants(cmd, gbufferPipeline, RHI_SHADER_STAGE_VERTEX, 0, sizeof(pc), &pc);
-              backend->drawIndexed(cmd, uploadedIndexCount, 1, 0, 0, 0);
             }
           }
         );
@@ -473,7 +506,7 @@ int main(int argc, char** argv) {
             backend->bindPipeline(cmd, lightingPipeline);
             backend->bindDescriptorSet(cmd, lightingPipeline, 0, lightingSet);
 
-            LightingPC pc = makeLightingConstants(scene);
+            LightingPC pc = makeLightingConstants(world);
             backend->pushConstants(cmd, lightingPipeline, RHI_SHADER_STAGE_FRAGMENT, 0, sizeof(pc), &pc);
             backend->draw(cmd, 3, 1, 0, 0);
           }
@@ -606,7 +639,7 @@ int main(int argc, char** argv) {
       if (!loadError.empty())
         ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%s", loadError.c_str());
       ImGui::Separator();
-      drawScenePanel(scene, currentModelPath.c_str());
+      drawScenePanel(world, registry, removeRequested);
       ImGui::End();
 
       renderDebugUI(renderer);
@@ -615,38 +648,51 @@ int main(int argc, char** argv) {
 
       renderer.endFrame();
 
-      // Buffer swaps happen after submission so the GPU is no longer reading the old ones.
-      if (loadRequested || cubeRequested) {
-        if (cubeRequested) {
-          const float aspect = scene.camera.aspect();
-          const float fov    = scene.camera.fovY();
-          const float nearP  = scene.camera.nearPlane();
-          const float farP   = scene.camera.farPlane();
+      // Deferred past endFrame() so the GPU is no longer reading the buffers these touch.
+      if (loadRequested || cubeRequested || !removeRequested.empty()) {
+        backend->waitIdle();
 
-          scene = Scene{};
-          scene.camera.setAspect(aspect);
-          scene.camera.setPerspective(fov, nearP, farP);
-          scene.camera.setPosition({0.0f, 0.0f, 3.0f});
-          scene.camera.setRotation(-90.0f, 0.0f);
+        for (ModelHandle handle : removeRequested) {
+          registry.remove(backend, handle);
+          world.instances.erase(
+            std::remove_if(world.instances.begin(), world.instances.end(),
+                            [&](const ModelInstance& inst) { return inst.handle == handle; }),
+            world.instances.end());
+        }
+        removeRequested.clear();
+
+        if (cubeRequested) {
+          const float aspect = world.camera.aspect();
+          const float fov    = world.camera.fovY();
+          const float nearP  = world.camera.nearPlane();
+          const float farP   = world.camera.farPlane();
+
+          registry.destroyAll(backend);
+          world.instances.clear();
+
+          world.camera.setAspect(aspect);
+          world.camera.setPerspective(fov, nearP, farP);
+          world.camera.setPosition({0.0f, 0.0f, 3.0f});
+          world.camera.setRotation(-90.0f, 0.0f);
+
+          const ModelHandle handle = registry.add(backend, "", makeCubeScene());
+          world.instances.push_back(ModelInstance{ handle, glm::mat4(1.0f), true });
 
           currentModelPath.clear();
           loadError.clear();
-          uploadSceneGeometry(false);
-        } else {
+        } else if (loadRequested) {
           Scene loaded;
           const ModelLoadResult r = loadOBJ(modelPathInput, loaded);
           if (!r.ok) {
             loadError = r.error;
           } else {
-            loaded.camera.setAspect(scene.camera.aspect());
-            loaded.camera.setPerspective(scene.camera.fovY(), scene.camera.nearPlane(), scene.camera.farPlane());
-            frameCamera(loaded);
+            printSceneStats(modelPathInput, loaded);
+            const ModelHandle handle = registry.add(backend, modelPathInput, std::move(loaded));
+            world.instances.push_back(ModelInstance{ handle, glm::mat4(1.0f), false });
 
-            scene = std::move(loaded);
             currentModelPath = modelPathInput;
             loadError.clear();
-            uploadSceneGeometry(true);
-            printSceneStats(currentModelPath.c_str(), scene);
+            frameCamera(world, registry);
           }
         }
         loadRequested = false;
@@ -685,8 +731,7 @@ int main(int argc, char** argv) {
 
     backend->destroyPipeline(gbufferPipeline);
 
-    if (vertexBuffer) backend->destroyBuffer(vertexBuffer);
-    if (indexBuffer)  backend->destroyBuffer(indexBuffer);
+    registry.destroyAll(backend);
 
     shutdownDebugUI();
     }

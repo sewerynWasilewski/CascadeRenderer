@@ -35,13 +35,55 @@ struct Mesh {
   bool valid() const { return indexCount > 0; }
 };
 
+// Flat CPU geometry for one loaded unit - what the OBJ loader fills in. Deliberately has no
+// camera/light/world-placement: those live on World, since a World holds many of these.
 struct Scene {
-  PerspectiveCamera          camera;
-  DirectionalLight           sun;
-
   std::vector<Vertex>        vertices;
   std::vector<u32>           indices;
-
   std::vector<Mesh>          meshes;
-  glm::vec3                  ambient{0.03f, 0.03f, 0.04f};
+};
+
+struct SceneBounds {
+  glm::vec3 center{0.0f};
+  float     radius = 1.0f;
+};
+
+struct ModelHandle {
+  u32 id = 0; // 0 is reserved as invalid; real handles start at 1
+
+  bool valid() const { return id != 0; }
+  bool operator==(const ModelHandle& o) const { return id == o.id; }
+};
+
+// GPU-resident asset, owned by ModelRegistry: uploaded once when loaded, never re-uploaded
+// per frame. Submeshes (what used to be top-level Scene::meshes) index into this asset's own
+// vertexBuffer/indexBuffer, not a shared one. Carries no placement - that's ModelInstance's job,
+// so the same asset could be drawn from multiple places without re-uploading geometry.
+struct ModelAsset {
+  ModelHandle handle;
+  std::string sourcePath; // empty for the built-in default cube
+  SceneBounds bounds;     // local space, computed once at load time
+
+  u32 vertexCount = 0;
+  u32 indexCount  = 0;
+
+  void* vertexBuffer = nullptr;
+  void* indexBuffer  = nullptr;
+  std::vector<Mesh> submeshes;
+};
+
+// One placed instance of a ModelAsset: just a handle + a transform, no GPU resources of its
+// own - cheap to add/remove/rebuild, unlike the asset it points to.
+struct ModelInstance {
+  ModelHandle handle;
+  glm::mat4   transform{1.0f};
+  bool        animated = false; // true only for the spinning default cube
+};
+
+// The app-level world: one camera/light/ambient shared by every placed instance.
+struct World {
+  PerspectiveCamera           camera;
+  DirectionalLight            sun;
+  glm::vec3                   ambient{0.03f, 0.03f, 0.04f};
+  std::vector<ModelInstance>  instances;
 };

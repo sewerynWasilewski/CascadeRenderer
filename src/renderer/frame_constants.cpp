@@ -1,16 +1,6 @@
 #include "frame_constants.h"
 
-std::vector<MeshDraw> buildMeshDraws(const Scene& scene) {
-  const glm::mat4 viewProjection = scene.camera.viewProjection();
-
-  std::vector<MeshDraw> draws;
-  draws.reserve(scene.meshes.size());
-  for (const Mesh& mesh : scene.meshes) {
-    draws.push_back({ viewProjection * mesh.transform, mesh.transform,
-                      mesh.firstIndex, mesh.indexCount });
-  }
-  return draws;
-}
+#include <glm/gtc/matrix_access.hpp>
 
 SceneBounds computeSceneBounds(const Scene& scene) {
   if (scene.vertices.empty()) return SceneBounds{};
@@ -29,16 +19,43 @@ SceneBounds computeSceneBounds(const Scene& scene) {
   return bounds;
 }
 
-LightingPC makeLightingConstants(const Scene& scene) {
+LightingPC makeLightingConstants(const World& world) {
   LightingPC pc{};
-  pc.invViewProj         = glm::inverse(scene.camera.viewProjection());
-  pc.lightDirToLight     = glm::vec4(scene.sun.directionToLight(), 0.0f);
-  pc.lightColorIntensity = glm::vec4(scene.sun.color, scene.sun.intensity);
-  pc.cameraPosition      = glm::vec4(scene.camera.position(), 1.0f);
-  pc.ambient             = glm::vec4(scene.ambient, 0.0f);
+  pc.invViewProj         = glm::inverse(world.camera.viewProjection());
+  pc.lightDirToLight     = glm::vec4(world.sun.directionToLight(), 0.0f);
+  pc.lightColorIntensity = glm::vec4(world.sun.color, world.sun.intensity);
+  pc.cameraPosition      = glm::vec4(world.camera.position(), 1.0f);
+  pc.ambient             = glm::vec4(world.ambient, 0.0f);
   return pc;
 }
 
 PresentPC makePresentConstants(float exposure, i32 debugMode) {
   return PresentPC{ exposure, debugMode };
+}
+
+Frustum extractFrustum(const glm::mat4& viewProjection) {
+  const glm::vec4 row0 = glm::row(viewProjection, 0);
+  const glm::vec4 row1 = glm::row(viewProjection, 1);
+  const glm::vec4 row2 = glm::row(viewProjection, 2);
+  const glm::vec4 row3 = glm::row(viewProjection, 3);
+
+  Frustum frustum;
+  frustum.planes[0] = row3 + row0; // left
+  frustum.planes[1] = row3 - row0; // right
+  frustum.planes[2] = row3 + row1; // bottom
+  frustum.planes[3] = row3 - row1; // top
+  frustum.planes[4] = row2;        // near - GLM_FORCE_DEPTH_ZERO_TO_ONE means clip-space z is already in [0,1]
+  frustum.planes[5] = row3 - row2; // far
+
+  for (glm::vec4& plane : frustum.planes) {
+    plane /= glm::length(glm::vec3(plane));
+  }
+  return frustum;
+}
+
+bool frustumContainsSphere(const Frustum& frustum, const glm::vec3& center, float radius) {
+  for (const glm::vec4& plane : frustum.planes) {
+    if (glm::dot(glm::vec3(plane), center) + plane.w < -radius) return false;
+  }
+  return true;
 }
