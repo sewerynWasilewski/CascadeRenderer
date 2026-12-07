@@ -56,10 +56,13 @@ public:
   // release in any slot). Must be called before rebinding memory — vkBindImageMemory/
   // vkBindBufferMemory can only be called once per Vulkan object, so a pooled handle from
   // a previous frame carries a stale memory binding and cannot be reused at a new offset.
-  void flushMemoryType(u32 memType) {
+  // Returns the destroyed handles: the backend may hand their addresses to new objects.
+  std::vector<void*> flushMemoryType(u32 memType) {
     assert(mBackend);
-    destroyMatching(mFreeList, memType);
-    for (auto& pending : mPendingRelease) destroyMatching(pending, memType);
+    std::vector<void*> destroyed;
+    destroyMatching(mFreeList, memType, destroyed);
+    for (auto& pending : mPendingRelease) destroyMatching(pending, memType, destroyed);
+    return destroyed;
   }
 
   // Destroys all free handles, including anything still pending release. Call on shutdown
@@ -103,10 +106,11 @@ private:
     }
   }
 
-  void destroyMatching(FreeMap& map, u32 memType) {
+  void destroyMatching(FreeMap& map, u32 memType, std::vector<void*>& destroyed) {
     for (auto it = map.begin(); it != map.end(); ) {
       if (it->first.memType == memType) {
         destroyEntries(it->first.kind, it->second);
+        for (const auto& e : it->second) destroyed.push_back(e.handle);
         it = map.erase(it);
       } else {
         ++it;
