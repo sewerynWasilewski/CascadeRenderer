@@ -87,6 +87,7 @@ public:
   const std::vector<RGEdge>& edges()       const { return mEdges; }
   const std::vector<RGBarrier>& barriers() const { return mBarriers; }
   const std::vector<RGResourceData>& resources() const { return mResources; }
+  const std::vector<void*>& gpuHandles()   const { return mGPUHandles; }
 #endif
 
   void compile(); 
@@ -133,6 +134,10 @@ private:
   // Persistent (survive reset, freed in destroy)
   std::array<RHIMemoryBlock, MAX_RHI_MEMORY_TYPE_INDEX + 1> mMemoryPools = {};
 
+  // Pooled handles keep their binding across frames, so this outlives reset().
+  struct BoundRange { u32 block_id; u64 offset; };
+  std::unordered_map<void*, BoundRange> mBoundRanges;
+
   std::array<u64,  MAX_RHI_MEMORY_TYPE_INDEX + 1> mPlannedPoolSizes        = {};
   std::array<u64,  MAX_RHI_MEMORY_TYPE_INDEX + 1> mPlanHashes       = {};
   std::array<bool, MAX_RHI_MEMORY_TYPE_INDEX + 1> mShouldReallocate = {};
@@ -168,6 +173,9 @@ private:
   inline void* createRHIHandle(RHIResourceKind kind, RHIResourceDesc desc);
 
   inline bool isTransientInMemType(u32 resIndex, u32 memType) const;
+  bool verifyBindingsMatchPlan(u32 memType) const;
+  void reassignPooledHandles(u32 memType, const std::vector<RHIUsage>& firstUsageOf, const std::vector<bool>& firstIsWriteOf);
+  void syncEntryBarrier(u32 resIndex, RHIUsage firstUsage, bool firstIsWrite);
 
   u32  beginProfiling(void* cmdBuf, u32 passCount);
   void endProfiling(u32 passCount);

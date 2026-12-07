@@ -3,6 +3,7 @@
 #include "rg/RenderGraph.h"
 #include "mock_backend.h"
 #include <algorithm>
+#include <unordered_set>
 
 // Note: findings/finding2 (fnv1a ODR violation) has no runtime test — the bug manifests
 // as a linker error when two TUs include algorithm.h. The fix (inline) is verified by the
@@ -195,4 +196,45 @@ TEST_CASE("aliasing barriers are emitted every frame, not only when reallocating
   // Same plan: the pool is not reallocated, but a and b still share memory.
   rg.compile(); rg.plan(); rg.allocate();
   CHECK(aliasCount() == 1);
+}
+
+// flushMemoryType() destroys pooled handles behind RenderGraph's back. A real allocator
+// hands the freed address to the next image, which must not inherit the old binding.
+TEST_CASE("an image created at a flushed handle's address gets bound") {
+  struct ReusingBackend final : MockBackend {
+    std::vector<void*> freed;
+    std::unordered_set<void*> bound;
+    void* createImage(const RHITextureDesc& d) override {
+      if (freed.empty()) return MockBackend::createImage(d);
+      void* h = freed.back();
+      freed.pop_back();
+      return h;
+    }
+    void destroyImage(void* h) override { bound.erase(h); freed.push_back(h); }
+    void bindMemory(void* h, RHIResourceKind, RHIMemoryBlock, u64) override { bound.insert(h); }
+  };
+
+  ReusingBackend backend;
+  RenderGraph rg;
+  rg.setBackend(&backend);
+
+  // Size requirements come from the mock (all equal), so descs differing in width
+  // change pool matching but not the plan.
+  auto frame = [&](std::initializer_list<u32> widths) {
+    std::vector<RGResourceHandle> res;
+    for (u32 w : widths)
+      res.push_back(rg.createImage("img", RHI_MEMORY_GPU_ONLY, RHITextureDesc{w, 16, 1, 1, 1}));
+    rg.addPass("Write", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+      [&](RenderGraph::PassBuilder& p) { for (auto& r : res) r = p.write(r, RHI_USAGE_COLOR_ATTACHMENT); },
+      [](RGResources&, void*) {});
+    rg.compile(); rg.plan(); rg.allocate();
+    for (u32 i = 0; i < static_cast<u32>(rg.gpuHandles().size()); i++)
+      CHECK_MESSAGE(backend.bound.count(rg.gpuHandles()[i]), "resource ", i, " has no memory bound");
+    rg.reset();
+  };
+
+  frame({16, 16, 16});  // three same-desc images, bound at 0, 1024, 2048
+  frame({16, 32});      // new plan: the two unused pooled handles are flushed
+  frame({16, 64});      // same plan, pool miss for the second image -> reuses a flushed address
+  rg.destroy();
 }

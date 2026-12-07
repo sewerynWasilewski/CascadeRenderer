@@ -1,9 +1,11 @@
 #pragma once
+#include <cstdint>
 #include "rhi/IRHIBackend.h"
 
 struct MockBackend : IRHIBackend {
-  void* createImage(const RHITextureDesc&)                         override { return reinterpret_cast<void*>(0xDEAD); }
-  void* createBuffer(const RHIBufferDesc&)                         override { return reinterpret_cast<void*>(0xDEAD); }
+  // RenderGraph tracks bindings per handle, so handles must be unique.
+  void* createImage(const RHITextureDesc&)                         override { return nextHandle(); }
+  void* createBuffer(const RHIBufferDesc&)                         override { return nextHandle(); }
   void  destroyImage(void*)                                        override {}
   void  destroyBuffer(void*)                                       override {}
   RHIMemoryRequirements getMemoryRequirements(void*, RHIResourceKind) override { return {1024, 256}; }
@@ -50,4 +52,8 @@ struct MockBackend : IRHIBackend {
   void           writeTimestamp(void*, void*, u32, bool)                    override {}
   bool           getTimestampResults(void*, u32, u32, u64*)                 override { return false; }
   double         getTimestampPeriodNs()                                const override { return 1.0; }
+
+private:
+  uintptr_t mNextHandle = 0x10000;
+  void* nextHandle() { mNextHandle += 0x100; return reinterpret_cast<void*>(mNextHandle); }
 };

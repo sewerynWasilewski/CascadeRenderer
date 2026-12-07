@@ -3,6 +3,13 @@
 
 static constexpr float kMemorySlackMul = 1.5f;
 
+// A cleared color/depth attachment discards its contents, so it starts from UNDEFINED.
+static RHIUsage entryStateFor(RHIUsage handleLastUsage, RHIUsage firstUsage, bool firstIsWrite) {
+  const bool isFreshClearedAttachment =
+    firstIsWrite && (firstUsage & (RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_DEPTH_ATTACHMENT)) != 0;
+  return isFreshClearedAttachment ? RHI_USAGE_NONE : handleLastUsage;
+}
+
 RGResourceHandle RenderGraph::PassBuilder::write(RGResourceHandle handle, RHIUsage usage) {
   assert(handle.valid());
   assert(handle.epoch == mRG.mEpoch        && "stale handle: used across reset()");
@@ -304,9 +311,7 @@ void RenderGraph::compile() {
         // the previous frame's last pass). A preserving transition into a cleared attachment
         // let stale GPU-side compression metadata survive the clear on tile-based hardware,
         // showing up as a flickering grid of corrupted blocks over geometry.
-        const bool isFreshClearedAttachment =
-          u.is_write && (u.usage & (RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_DEPTH_ATTACHMENT)) != 0;
-        const RHIUsage entryState = isFreshClearedAttachment ? RHI_USAGE_NONE : mLastUsages[u.resource_id];
+        const RHIUsage entryState = entryStateFor(mLastUsages[u.resource_id], u.usage, u.is_write);
         if (entryState == u.usage) continue;
         mBarriers.push_back({
           u.resource_id,
@@ -457,10 +462,13 @@ void RenderGraph::allocate() {
   assert(mBackend);
 
   std::vector<RHIUsage> firstUsageOf(mResources.size(), RHI_USAGE_NONE);
+  std::vector<bool>     firstIsWriteOf(mResources.size(), false);
   std::vector<RHIUsage> lastUsageOf(mResources.size(), RHI_USAGE_NONE);
   for (const auto& u : mUsages) {
-    if (mPasses[u.pass_id].global_index == mResources[u.resource_id].first_pass)
-      firstUsageOf[u.resource_id] = u.usage;
+    if (mPasses[u.pass_id].global_index == mResources[u.resource_id].first_pass) {
+      firstUsageOf[u.resource_id]   = u.usage;
+      firstIsWriteOf[u.resource_id] = u.is_write;
+    }
     if (mPasses[u.pass_id].global_index == mResources[u.resource_id].last_pass)
       lastUsageOf[u.resource_id] = u.usage;
   }
@@ -506,6 +514,8 @@ void RenderGraph::allocate() {
     }
 
     if (!mShouldReallocate[memType]) {
+      reassignPooledHandles(memType, firstUsageOf, firstIsWriteOf);
+
       // Pool itself doesn't need resizing, but tryAcquire() in compile() may still have
       // missed the pool (frame-in-flight generation delay) for an individual resource
       // whose shape didn't change - that one has a fresh, unbound handle from this frame.
@@ -514,15 +524,18 @@ void RenderGraph::allocate() {
         if (!mNeedsBind[i]) continue;
 
         mBackend->bindMemory(mGPUHandles[i], mResources[i].kind, mMemoryPools[memType], mResources[i].physical_range.offset);
+        mBoundRanges[mGPUHandles[i]] = { mMemoryPools[memType].id, mResources[i].physical_range.offset };
         mNeedsBind[i] = false;
       }
+      assert(verifyBindingsMatchPlan(memType) && "transient handle is not bound where plan() placed its resource");
       continue;
     }
 
     // Rare (pool resize only) - safe to pay a full wait here, since destroying handles
     // below must not race any frame-in-flight slot that hasn't rotated back yet.
     mBackend->waitIdle();
-    mResourcePool.flushMemoryType(memType);
+    for (void* destroyed : mResourcePool.flushMemoryType(memType))
+      mBoundRanges.erase(destroyed);
 
     if(mPlannedPoolSizes[memType] > mMemoryPools[memType].size){
       if (mMemoryPools[memType].size > 0)
@@ -533,11 +546,16 @@ void RenderGraph::allocate() {
     for(u32 i = 0; i < numResources; i++){
       if (!isTransientInMemType(i, memType)) continue;
 
+      mBoundRanges.erase(mGPUHandles[i]);
       destroyRHIHandle(i);
       createRHIHandle(i);
+      mLastUsages[i] = RHI_USAGE_NONE;
+      syncEntryBarrier(i, firstUsageOf[i], firstIsWriteOf[i]);
       mBackend->bindMemory(mGPUHandles[i], mResources[i].kind, mMemoryPools[memType], mResources[i].physical_range.offset);
+      mBoundRanges[mGPUHandles[i]] = { mMemoryPools[memType].id, mResources[i].physical_range.offset };
       mNeedsBind[i] = false;
     }
+    assert(verifyBindingsMatchPlan(memType) && "transient handle is not bound where plan() placed its resource");
 
   }
 }
@@ -756,6 +774,119 @@ void RenderGraph::reset() {
   mEpoch++;
 }
 
+// tryAcquire() matches by descriptor only, but a pooled handle stays bound where it was
+// first bound. Gives each resource a handle bound at its planned offset, if one exists.
+void RenderGraph::reassignPooledHandles(u32 memType, const std::vector<RHIUsage>& firstUsageOf,
+                                        const std::vector<bool>& firstIsWriteOf) {
+  std::vector<u32> group;
+  for (u32 i = 0; i < static_cast<u32>(mResources.size()); i++)
+    if (isTransientInMemType(i, memType)) group.push_back(i);
+  std::sort(group.begin(), group.end(), [&](u32 a, u32 b) {
+    if (mResources[a].kind != mResources[b].kind) return mResources[a].kind < mResources[b].kind;
+    return mResources[a].desc_hash < mResources[b].desc_hash;
+  });
+
+  struct Held { void* handle; RHIUsage last_usage; bool bound_here; u64 offset; bool taken; };
+  const u32 blockId = mMemoryPools[memType].id;
+
+  for (size_t begin = 0; begin < group.size(); ) {
+    size_t end = begin + 1;
+    while (end < group.size() && mResources[group[end]].kind == mResources[group[begin]].kind &&
+           mResources[group[end]].desc_hash == mResources[group[begin]].desc_hash) end++;
+
+    std::vector<Held> held;
+    for (size_t k = begin; k < end; k++) {
+      const u32 r = group[k];
+      const auto it = mBoundRanges.find(mGPUHandles[r]);
+      const bool boundHere = it != mBoundRanges.end() && it->second.block_id == blockId;
+      held.push_back({ mGPUHandles[r], mLastUsages[r], boundHere, boundHere ? it->second.offset : 0, false });
+    }
+
+    std::vector<int> pick(end - begin, -1);
+    for (size_t k = begin; k < end; k++)
+      for (size_t h = 0; h < held.size(); h++)
+        if (!held[h].taken && held[h].bound_here && held[h].offset == mResources[group[k]].physical_range.offset) {
+          pick[k - begin] = static_cast<int>(h); held[h].taken = true; break;
+        }
+    for (size_t k = begin; k < end; k++) {
+      if (pick[k - begin] >= 0) continue;
+      for (size_t h = 0; h < held.size(); h++)
+        if (!held[h].taken && !mBoundRanges.count(held[h].handle)) { pick[k - begin] = static_cast<int>(h); held[h].taken = true; break; }
+    }
+    for (size_t k = begin; k < end; k++) {
+      if (pick[k - begin] >= 0) continue;
+      for (size_t h = 0; h < held.size(); h++)
+        if (!held[h].taken) { pick[k - begin] = static_cast<int>(h); held[h].taken = true; break; }
+    }
+
+    for (size_t k = begin; k < end; k++) {
+      const u32 r = group[k];
+      const Held& h = held[pick[k - begin]];
+      const void* previous = mGPUHandles[r];
+      const RHIUsage previousUsage = mLastUsages[r];
+      mGPUHandles[r] = h.handle;
+      mLastUsages[r] = h.last_usage;
+      mNeedsBind[r]  = !mBoundRanges.count(h.handle);
+      if (!mNeedsBind[r] && !(h.bound_here && h.offset == mResources[r].physical_range.offset)) {
+        // A Vulkan image can't be rebound. Safe to destroy: its frame slot has retired.
+        mBoundRanges.erase(h.handle);
+        destroyRHIHandle(r);
+        createRHIHandle(r);
+        mLastUsages[r] = RHI_USAGE_NONE;
+        mNeedsBind[r]  = true;
+      }
+      if (mGPUHandles[r] != previous || mLastUsages[r] != previousUsage)
+        syncEntryBarrier(r, firstUsageOf[r], firstIsWriteOf[r]);
+    }
+    begin = end;
+  }
+}
+
+// compile() derived the entry barrier from the previously acquired handle's state.
+void RenderGraph::syncEntryBarrier(u32 resIndex, RHIUsage firstUsage, bool firstIsWrite) {
+  const auto it = std::find_if(mBarriers.begin(), mBarriers.end(), [&](const RGBarrier& b) {
+    return b.resource_id == resIndex && b.src_pass == RG_INVALID_ID;
+  });
+  const RHIUsage entryState = entryStateFor(mLastUsages[resIndex], firstUsage, firstIsWrite);
+  if (entryState == firstUsage) {
+    if (it != mBarriers.end()) mBarriers.erase(it);
+    return;
+  }
+  if (it != mBarriers.end()) {
+    it->before_usage = static_cast<u32>(entryState);
+    return;
+  }
+  mBarriers.push_back({
+    resIndex,
+    static_cast<u32>(entryState),
+    static_cast<u32>(firstUsage),
+    RG_INVALID_ID,
+    mResources[resIndex].first_pass,
+    RHI_BARRIER_TRANSITION
+  });
+}
+
+// Logs every offender before returning false.
+bool RenderGraph::verifyBindingsMatchPlan(u32 memType) const {
+  bool ok = true;
+  for (u32 i = 0; i < static_cast<u32>(mResources.size()); i++) {
+    if (!isTransientInMemType(i, memType)) continue;
+    const RGMemoryRange& planned = mResources[i].physical_range;
+    const auto it = mBoundRanges.find(mGPUHandles[i]);
+    if (it != mBoundRanges.end() && it->second.block_id == mMemoryPools[memType].id && it->second.offset == planned.offset)
+      continue;
+    ok = false;
+    if (it == mBoundRanges.end())
+      std::fprintf(stderr, "RenderGraph::allocate(): '%s' (handle %p) is not bound, planned offset %llu\n",
+        mResources[i].name, mGPUHandles[i], (unsigned long long)planned.offset);
+    else
+      std::fprintf(stderr, "RenderGraph::allocate(): '%s' (handle %p) is bound at block %u offset %llu, but plan() put it at block %u offset %llu\n",
+        mResources[i].name, mGPUHandles[i], it->second.block_id, (unsigned long long)it->second.offset,
+        mMemoryPools[memType].id, (unsigned long long)planned.offset);
+  }
+  return ok;
+}
+
 void RenderGraph::destroy() {
   reset();
   if (mBackend) {
@@ -765,6 +896,7 @@ void RenderGraph::destroy() {
       if (pool.size > 0) mBackend->freePool(pool);
     if (mQueryPool) mBackend->destroyQueryPool(mQueryPool);
   }
+  mBoundRanges.clear();
   mQueryPool = nullptr;
   mQueryPoolCapacity = 0;
   mQueriesPerSlot = 0;
