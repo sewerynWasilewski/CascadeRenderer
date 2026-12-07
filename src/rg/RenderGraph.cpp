@@ -821,6 +821,7 @@ void RenderGraph::reset() {
   mEdges.clear();
   mBarriers.clear();
   mExecutors.clear();
+  mPassArena.reset();
   mGPUHandles.clear();
   mLastUsages.clear();
   mNeedsBind.clear();

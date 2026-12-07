@@ -22,7 +22,7 @@ RGPassHandle RenderGraph::addPass(const char* name, RGPassFlags flags, Setup&& s
   pass.barrier_count = 0;
   mPasses.push_back(pass);
 
-  mExecutors.emplace_back(std::make_unique<RGPassCallback<Execute>>(std::forward<Execute>(exec)));
+  mExecutors.push_back(mPassArena.create<RGPassCallback<Execute>>(std::forward<Execute>(exec)));
 
   PassBuilder builder(*this, passId);
   std::invoke(setup, builder);

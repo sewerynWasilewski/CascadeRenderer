@@ -132,7 +132,7 @@ private:
   std::vector<RGResourceUsage>                mUsages;
   std::vector<RGEdge>                         mEdges;
   std::vector<RGBarrier>                      mBarriers;
-  std::vector<std::unique_ptr<RGPassExecute>> mExecutors;
+  std::vector<RGPassExecute*>                 mExecutors;  // non-owning - owned by mPassArena
   std::vector<void*>                          mGPUHandles;  // parallel to mResources
   std::vector<RHIUsage>                       mLastUsages;  // last GPU state per handle
   std::vector<bool>                           mNeedsBind;   // true: compile() created a fresh handle this frame, not yet bound
@@ -152,6 +152,7 @@ private:
 
   IRHIBackend*          mBackend = nullptr;
   TransientResourcePool mResourcePool;
+  RGPassArena           mPassArena; // owns the RGPassExecute instances mExecutors points to
 
   bool                      mProfilingEnabled  = false;
   void*                     mQueryPool         = nullptr;
