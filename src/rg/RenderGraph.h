@@ -117,6 +117,14 @@ public:
   u64 memoryPoolSize(u32 memType) const { return mMemoryPools[memType].size; }
 
 private:
+  // Scratch types/buffers reused across plan() calls (per RHIMemoryType) instead of being
+  // reallocated every call - plan() runs every frame on essentially the same working set size.
+  struct RGFreeRange { u64 offset; u64 size; };
+  std::vector<u32>         mPlanSorted;
+  std::vector<u32>         mPlanActive;
+  std::vector<u32>         mPlanToExpire;
+  std::vector<RGFreeRange> mPlanFreeList;
+
   // Per-frame
   std::vector<RGPassData>                     mPasses;
   std::vector<u32>                            mSortedPasses;

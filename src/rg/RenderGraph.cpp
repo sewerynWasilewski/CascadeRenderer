@@ -1,5 +1,6 @@
 #include "RenderGraph.h"
 #include "core/algorithm.h"
+#include <utility>
 
 static constexpr float kMemorySlackMul = 1.5f;
 
@@ -9,6 +10,33 @@ static RHIUsage entryStateFor(RHIUsage handleLastUsage, RHIUsage firstUsage, boo
     firstIsWrite && (firstUsage & (RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_DEPTH_ATTACHMENT)) != 0;
   return isFreshClearedAttachment ? RHI_USAGE_NONE : handleLastUsage;
 }
+
+namespace {
+
+// (resource_id, version) -> pass_id entry, used by RenderGraph::compile() step 1 to find
+// write/read matches for an (resource_id, version) key via sort + binary search instead of
+// a hash map.
+struct KeyedPass { u64 key; u32 pass_id; };
+
+// At most one writer exists per key (version only increments on write), so `writers` has
+// unique keys; returns its index in `writers`, or -1 if this version was never written.
+long findWriterIdx(const std::vector<KeyedPass>& writers, u64 key) {
+  auto it = std::lower_bound(writers.begin(), writers.end(), key,
+    [](const KeyedPass& e, u64 k) { return e.key < k; });
+  return (it != writers.end() && it->key == key) ? static_cast<long>(it - writers.begin()) : -1;
+}
+
+// `readers` may hold several entries for the same key (multiple readers of one version).
+std::pair<std::vector<KeyedPass>::const_iterator, std::vector<KeyedPass>::const_iterator>
+readersOfKey(const std::vector<KeyedPass>& readers, u64 key) {
+  auto lo = std::lower_bound(readers.begin(), readers.end(), key,
+    [](const KeyedPass& e, u64 k) { return e.key < k; });
+  auto hi = std::upper_bound(readers.begin(), readers.end(), key,
+    [](u64 k, const KeyedPass& e) { return k < e.key; });
+  return { lo, hi };
+}
+
+} // namespace
 
 RGResourceHandle RenderGraph::PassBuilder::write(RGResourceHandle handle, RHIUsage usage) {
   assert(handle.valid());
@@ -130,15 +158,25 @@ void RenderGraph::compile() {
   // 1. Build mEdges from matching (resource_id, version) write -> read pairs.
   {
     mEdges.reserve(mUsages.size());
-    std::unordered_map<u64, u32> writePass;   // key -> from_pass
-    std::unordered_map<u64, std::vector<u32>> readPass;
-    std::unordered_map<u64, bool> wasRead;
-    writePass.reserve(mUsages.size());
 
+    // Flat (key, pass_id) entries per write/read usage, sorted by key = (resource_id, version) -
+    // same sort + linear-scan/binary-search pattern step 6 already uses, instead of hash maps
+    // rebuilt from scratch (heap buckets, hashing cost) every frame. At most one writer exists
+    // per key since version only increments on write, so `writers` has unique keys.
+    std::vector<KeyedPass> writers;
+    std::vector<KeyedPass> readers;
+    writers.reserve(mUsages.size());
+    readers.reserve(mUsages.size());
     for (const auto& u : mUsages) {
-      if (!u.is_write) readPass[(u64)u.resource_id << 32 | u.version].push_back(u.pass_id);
-      else writePass[(u64)u.resource_id << 32 | u.version] = u.pass_id;
+      const u64 key = (u64)u.resource_id << 32 | u.version;
+      if (u.is_write) writers.push_back({ key, u.pass_id });
+      else            readers.push_back({ key, u.pass_id });
     }
+    const auto byKey = [](const KeyedPass& a, const KeyedPass& b) { return a.key < b.key; };
+    std::sort(writers.begin(), writers.end(), byKey);
+    std::sort(readers.begin(), readers.end(), byKey);
+
+    std::vector<bool> consumed(writers.size(), false); // writer has a WAW or RAW successor in-graph
 
     for (const auto& u : mUsages) {
       if (u.is_write) {
@@ -147,36 +185,34 @@ void RenderGraph::compile() {
         const u64 prevKey = (u64)u.resource_id << 32 | (u.version - 1);
 
         // Write After Read Edge
-        auto id = readPass.find(prevKey);
-        if (id != readPass.end()) {
-          for (u32 pass_id : id->second) {
-            if (pass_id != u.pass_id)
-              mEdges.push_back({ pass_id, u.pass_id, u.resource_id, u.version });
-          }
+        const auto [rlo, rhi] = readersOfKey(readers, prevKey);
+        for (auto rit = rlo; rit != rhi; ++rit) {
+          if (rit->pass_id != u.pass_id)
+            mEdges.push_back({ rit->pass_id, u.pass_id, u.resource_id, u.version });
         }
 
         // Write After Write Edge
-        auto it = writePass.find(prevKey);
-        if (it != writePass.end()) {
-          mEdges.push_back({ it->second, u.pass_id, u.resource_id, u.version });
-          wasRead[prevKey] = true;
+        const long wIdx = findWriterIdx(writers, prevKey);
+        if (wIdx >= 0) {
+          mEdges.push_back({ writers[wIdx].pass_id, u.pass_id, u.resource_id, u.version });
+          consumed[wIdx] = true;
         }
       } else {
         // Read After Write Edge
         const u64 key = (u64)u.resource_id << 32 | u.version;
-        auto it = writePass.find(key);
-        if (it != writePass.end()) {
-          mEdges.push_back({ it->second, u.pass_id, u.resource_id, u.version });
-          wasRead[key] = true;
+        const long wIdx = findWriterIdx(writers, key);
+        if (wIdx >= 0) {
+          mEdges.push_back({ writers[wIdx].pass_id, u.pass_id, u.resource_id, u.version });
+          consumed[wIdx] = true;
         }
       }
     }
 
     // Terminal writes (no in-graph reader)
-    for (auto& [key, fromPass] : writePass) {
-      if (!wasRead.count(key))
-        mEdges.push_back({ fromPass, RG_INVALID_ID,
-          static_cast<u32>(key >> 32), static_cast<u32>(key) });
+    for (size_t i = 0; i < writers.size(); i++) {
+      if (!consumed[i])
+        mEdges.push_back({ writers[i].pass_id, RG_INVALID_ID,
+          static_cast<u32>(writers[i].key >> 32), static_cast<u32>(writers[i].key) });
     }
   }
 
@@ -278,23 +314,28 @@ void RenderGraph::compile() {
   
   // 6. Generate mBarriers from usage transitions
   {
-    // O(U log U)
-    std::vector<u32> order;
-    order.reserve(mUsages.size());
+    // O(U): precompute the sort key once per usage so the O(U log U) sort below compares
+    // flat same-struct reads instead of chasing through mUsages then mPasses on every comparison.
+    struct SortKey { u32 resource_id; u32 global_index; u32 usage_idx; };
+    std::vector<SortKey> keys;
+    keys.reserve(mUsages.size());
     for (u32 i = 0; i < static_cast<u32>(mUsages.size()); i++) {
+      const u32 gidx = mPasses[mUsages[i].pass_id].global_index;
       // exclude usages from culled passes
-      if (mPasses[mUsages[i].pass_id].global_index != RG_INVALID_ID)
-        order.push_back(i);
+      if (gidx != RG_INVALID_ID)
+        keys.push_back({ mUsages[i].resource_id, gidx, i });
     }
     // Sort by (resource_id, global_index). Feedback loops are blocked in PassBuilder::read/write,
     // so each resource appears at most once per pass — global_index values within one resource
     // group are always distinct and the sort is fully determined.
-    std::sort(order.begin(), order.end(), [&](u32 a, u32 b) {
-      if (mUsages[a].resource_id != mUsages[b].resource_id)
-        return mUsages[a].resource_id < mUsages[b].resource_id;
-      return mPasses[mUsages[a].pass_id].global_index <
-            mPasses[mUsages[b].pass_id].global_index;
+    std::sort(keys.begin(), keys.end(), [](const SortKey& a, const SortKey& b) {
+      if (a.resource_id != b.resource_id) return a.resource_id < b.resource_id;
+      return a.global_index < b.global_index;
     });
+
+    std::vector<u32> order;
+    order.reserve(keys.size());
+    for (const SortKey& k : keys) order.push_back(k.usage_idx);
 
     // Emit barrier from UNDEFINED (RHI_USAGE_NONE) into the first recorded usage per resource. - Covers freshly created handles
     {
@@ -354,8 +395,6 @@ void RenderGraph::compile() {
 void RenderGraph::plan() {
   assert(mBackend);
 
-  struct FreeRange { u64 offset; u64 size; };
-
   struct PlanKey { u32 resource_id, first_pass, last_pass; u64 size, alignment; };
 
   auto align_up = [](u64 value, u64 alignment) -> u64 {
@@ -367,43 +406,43 @@ void RenderGraph::plan() {
 
   // Run free-list simulation independently per RHIMemoryType
   for (u32 memType = 0; memType <= MAX_RHI_MEMORY_TYPE_INDEX; memType++) {
-    std::vector<u32> sorted;
+    mPlanSorted.clear();
     for (u32 i = 0; i < static_cast<u32>(mResources.size()); i++) {
       if (!isTransientInMemType(i, memType)) continue;
-      sorted.push_back(i);
+      mPlanSorted.push_back(i);
     }
 
-    std::sort(sorted.begin(), sorted.end(), [&](u32 a, u32 b) {
+    std::sort(mPlanSorted.begin(), mPlanSorted.end(), [&](u32 a, u32 b) {
       if (mResources[a].first_pass != mResources[b].first_pass)
         return mResources[a].first_pass < mResources[b].first_pass;
       return mResources[a].last_pass < mResources[b].last_pass;
     });
 
-    std::vector<u32>       active;
-    std::vector<FreeRange> free_list;
+    mPlanActive.clear();
+    mPlanFreeList.clear();
     u64                    pool_size = 0;
     u64                    hash      = FNV1A_BASIS;  // chained via fnv1a()'s seed param below
 
-    for (u32 index : sorted) {
+    for (u32 index : mPlanSorted) {
       // Expire resources whose lifetime ended before this one starts
-      std::vector<u32> to_expire;
-      for (u32 a : active) {
+      mPlanToExpire.clear();
+      for (u32 a : mPlanActive) {
         if (mResources[a].last_pass < mResources[index].first_pass)
-          to_expire.push_back(a);
+          mPlanToExpire.push_back(a);
       }
-      for (u32 expired : to_expire) {
-        free_list.push_back({ planned_offsets[expired], planned_sizes[expired] });
-        active.erase(std::remove(active.begin(), active.end(), expired), active.end());
+      for (u32 expired : mPlanToExpire) {
+        mPlanFreeList.push_back({ planned_offsets[expired], planned_sizes[expired] });
+        mPlanActive.erase(std::remove(mPlanActive.begin(), mPlanActive.end(), expired), mPlanActive.end());
       }
 
       // Merge adjacent free ranges
-      std::sort(free_list.begin(), free_list.end(), [](const FreeRange& a, const FreeRange& b) {
+      std::sort(mPlanFreeList.begin(), mPlanFreeList.end(), [](const RGFreeRange& a, const RGFreeRange& b) {
         return a.offset < b.offset;
       });
-      for (size_t i = 0; i + 1 < free_list.size(); ) {
-        if (free_list[i].offset + free_list[i].size == free_list[i + 1].offset) {
-          free_list[i].size += free_list[i + 1].size;
-          free_list.erase(free_list.begin() + i + 1);
+      for (size_t i = 0; i + 1 < mPlanFreeList.size(); ) {
+        if (mPlanFreeList[i].offset + mPlanFreeList[i].size == mPlanFreeList[i + 1].offset) {
+          mPlanFreeList[i].size += mPlanFreeList[i + 1].size;
+          mPlanFreeList.erase(mPlanFreeList.begin() + i + 1);
         } else {
           i++;
         }
@@ -413,8 +452,8 @@ void RenderGraph::plan() {
       const u64 alignment = req.alignment;
 
       // Best-fit search - smallest range that fits after alignment padding
-      FreeRange* best = nullptr;
-      for (FreeRange& range : free_list) {
+      RGFreeRange* best = nullptr;
+      for (RGFreeRange& range : mPlanFreeList) {
         const u64 aligned_start = align_up(range.offset, alignment);
         const u64 padding       = aligned_start - range.offset;
         if (range.size >= req.size + padding) {
@@ -431,8 +470,8 @@ void RenderGraph::plan() {
         best->offset = aligned_start + req.size;
         best->size  -= padding + req.size;
         if (best->size == 0)
-          free_list.erase(std::remove_if(free_list.begin(), free_list.end(),
-            [](const FreeRange& r) { return r.size == 0; }), free_list.end());
+          mPlanFreeList.erase(std::remove_if(mPlanFreeList.begin(), mPlanFreeList.end(),
+            [](const RGFreeRange& r) { return r.size == 0; }), mPlanFreeList.end());
       } else {
         offset    = align_up(pool_size, alignment);
         pool_size = offset + req.size;
@@ -441,7 +480,7 @@ void RenderGraph::plan() {
       planned_offsets[index] = offset;
       planned_sizes[index]   = req.size;
       mResources[index].physical_range = { static_cast<u32>(memType), offset, req.size };
-      active.push_back(index);
+      mPlanActive.push_back(index);
 
       const PlanKey key{ index, mResources[index].first_pass, mResources[index].last_pass, req.size, req.alignment };
       hash = fnv1a(&key, sizeof(key), hash);
@@ -558,6 +597,22 @@ void RenderGraph::allocate() {
     assert(verifyBindingsMatchPlan(memType) && "transient handle is not bound where plan() placed its resource");
 
   }
+
+  // mBarriers now holds both compile()'s transition barriers and the aliasing barriers added
+  // above. Bucket them by dst_pass once so execute() can slice directly (like first_usage/
+  // usage_count already do for mUsages) instead of scanning the full array for every pass.
+  std::stable_sort(mBarriers.begin(), mBarriers.end(), [](const RGBarrier& a, const RGBarrier& b) {
+    return a.dst_pass < b.dst_pass;
+  });
+  {
+    size_t i = 0;
+    for (u32 gi = 0; gi < static_cast<u32>(mSortedPasses.size()); gi++) {
+      RGPassData& pass = mPasses[mSortedPasses[gi]];
+      pass.first_barrier = static_cast<u32>(i);
+      while (i < mBarriers.size() && mBarriers[i].dst_pass == gi) i++;
+      pass.barrier_count = static_cast<u32>(i) - pass.first_barrier;
+    }
+  }
 }
 
 u32 RenderGraph::beginProfiling(void* cmdBuf, u32 passCount) {
@@ -609,14 +664,13 @@ void RenderGraph::execute(void* cmdBuf) {
   const u32 passCount = static_cast<u32>(mSortedPasses.size());
   const u32 queryBase  = beginProfiling(cmdBuf, passCount);
 
-  // TO DO: Loop can be optimized, currently time complexity is O(P*B)
   // TO DO: Currently execute doesnt support cross-queue barrier (semaphores), later needs implemntation
   for (u32 gi = 0; gi < static_cast<u32>(mSortedPasses.size()); gi++) {
     const u32 passId       = mSortedPasses[gi];
     const RGPassData& pass = mPasses[passId];
 
-    for (const RGBarrier& b : mBarriers) {
-      if (b.dst_pass != gi) continue;
+    for (u32 bi = pass.first_barrier; bi < pass.first_barrier + pass.barrier_count; bi++) {
+      const RGBarrier& b = mBarriers[bi];
       RHIBarrierInfo info{
         mGPUHandles[b.resource_id],
         b.resource_id,

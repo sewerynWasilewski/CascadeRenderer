@@ -18,6 +18,8 @@ RGPassHandle RenderGraph::addPass(const char* name, RGPassFlags flags, Setup&& s
   pass.usage_count  = 0;
   pass.ref_count    = 0;
   pass.global_index = RG_INVALID_ID;
+  pass.first_barrier = 0;
+  pass.barrier_count = 0;
   mPasses.push_back(pass);
 
   mExecutors.emplace_back(std::make_unique<RGPassCallback<Execute>>(std::forward<Execute>(exec)));

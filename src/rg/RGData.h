@@ -19,6 +19,8 @@ struct RGPassData {
   u32           usage_count;
   u32           ref_count;    // for dead-pass culling
   u32           global_index; // position in topological order - set by compile()
+  u32           first_barrier; // index into RenderGraph::mBarriers - set by allocate()
+  u32           barrier_count; // set by allocate()
 };
 
 // Logical resource metadata.
