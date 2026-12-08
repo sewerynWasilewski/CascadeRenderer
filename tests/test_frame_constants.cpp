@@ -63,6 +63,24 @@ TEST_CASE("computeSceneBounds centers the AABB and returns half its diagonal") {
   CHECK(near(bounds.radius, glm::length(glm::vec3(2.0f, 4.0f, 6.0f)) * 0.5f));
 }
 
+TEST_CASE("computeDirectionalLightViewProj centers the bounds in NDC") {
+  DirectionalLight light;
+  light.direction = glm::vec3(0.0f, -1.0f, 0.0f);
+
+  SceneBounds bounds;
+  bounds.center = glm::vec3(1.0f, 2.0f, 3.0f);
+  bounds.radius = 5.0f;
+
+  const glm::mat4 viewProj = computeDirectionalLightViewProj(light, bounds);
+  const glm::vec4 clip = viewProj * glm::vec4(bounds.center, 1.0f);
+  const glm::vec3 ndc = glm::vec3(clip) / clip.w;
+
+  CHECK(near(ndc.x, 0.0f, 1e-4f));
+  CHECK(near(ndc.y, 0.0f, 1e-4f));
+  CHECK(ndc.z > 0.0f);
+  CHECK(ndc.z < 1.0f);
+}
+
 TEST_CASE("makePresentConstants forwards exposure and debug mode") {
   CHECK(near(makePresentConstants(0.75f).exposure, 0.75f));
   CHECK(near(makePresentConstants().exposure, 1.0f));

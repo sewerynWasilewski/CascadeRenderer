@@ -11,8 +11,13 @@ struct GbufferPC {
   glm::mat4 model;
 };
 
+struct ShadowPC {
+  glm::mat4 mvp; // lightViewProj * model
+};
+
 struct LightingPC {
   glm::mat4 invViewProj;
+  glm::mat4 lightViewProj;
   glm::vec4 lightDirToLight;
   glm::vec4 lightColorIntensity;
   glm::vec4 cameraPosition;
@@ -32,13 +37,18 @@ static_assert(sizeof(GbufferPC) == 128);
 static_assert(offsetof(GbufferPC, mvp) == 0);
 static_assert(offsetof(GbufferPC, model) == 64);
 
+static_assert(std::is_standard_layout_v<ShadowPC>);
+static_assert(sizeof(ShadowPC) == 64);
+static_assert(offsetof(ShadowPC, mvp) == 0);
+
 static_assert(std::is_standard_layout_v<LightingPC>);
-static_assert(sizeof(LightingPC) == 128);
+static_assert(sizeof(LightingPC) == 192);
 static_assert(offsetof(LightingPC, invViewProj) == 0);
-static_assert(offsetof(LightingPC, lightDirToLight) == 64);
-static_assert(offsetof(LightingPC, lightColorIntensity) == 80);
-static_assert(offsetof(LightingPC, cameraPosition) == 96);
-static_assert(offsetof(LightingPC, ambient) == 112);
+static_assert(offsetof(LightingPC, lightViewProj) == 64);
+static_assert(offsetof(LightingPC, lightDirToLight) == 128);
+static_assert(offsetof(LightingPC, lightColorIntensity) == 144);
+static_assert(offsetof(LightingPC, cameraPosition) == 160);
+static_assert(offsetof(LightingPC, ambient) == 176);
 
 static_assert(std::is_standard_layout_v<PresentPC>);
 static_assert(sizeof(PresentPC) == 8);

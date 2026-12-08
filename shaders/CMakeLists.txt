@@ -6,6 +6,8 @@ endif()
 set(SHADER_SOURCES
     gbuffer.vert
     gbuffer.frag
+    shadow.vert
+    shadow.frag
     fullscreen.vert
     lighting.frag
     present.frag

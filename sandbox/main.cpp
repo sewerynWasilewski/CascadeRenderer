@@ -197,6 +197,8 @@ void freePerFrameSets(IRHIBackend* backend, const std::vector<void*>& sets) {
   for (void* set : sets) backend->freeDescriptorSet(set);
 }
 
+constexpr u32 kShadowMapSize = 2048;
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -276,13 +278,29 @@ int main(int argc, char** argv) {
     gbufferPipelineDesc.vertexStride          = sizeof(Vertex);
     void* gbufferPipeline = backend->createPipeline(gbufferPipelineDesc);
 
-    // Lighting pass: fullscreen triangle, samples the GBuffer, writes HDR color
-    RHIDescriptorBinding lightingBindings[3] = {
+    // Shadow pass: depth-only, renders every instance from the directional light's view.
+    // Only position is bound - shadow.vert doesn't read normal/uv.
+    const RHIVertexAttribute shadowAttributes[1] = {
+      { 0, offsetof(Vertex, position), RHI_VERTEX_FLOAT3 },
+    };
+    RHIPipelineDesc shadowPipelineDesc{};
+    shadowPipelineDesc.vertexShaderPath     = SHADER_DIR "/shadow.vert.spv";
+    shadowPipelineDesc.fragmentShaderPath   = SHADER_DIR "/shadow.frag.spv";
+    shadowPipelineDesc.depthFormat          = RHI_FORMAT_D32_FLOAT;
+    shadowPipelineDesc.pushConstantSize     = sizeof(ShadowPC);
+    shadowPipelineDesc.vertexAttributes     = shadowAttributes;
+    shadowPipelineDesc.vertexAttributeCount = 1;
+    shadowPipelineDesc.vertexStride         = sizeof(Vertex);
+    void* shadowPipeline = backend->createPipeline(shadowPipelineDesc);
+
+    // Lighting pass: fullscreen triangle, samples the GBuffer + shadow map, writes HDR color
+    RHIDescriptorBinding lightingBindings[4] = {
       { 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, 1, RHI_SHADER_STAGE_FRAGMENT }, // albedo
       { 1, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, 1, RHI_SHADER_STAGE_FRAGMENT }, // normal
       { 2, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, 1, RHI_SHADER_STAGE_FRAGMENT }, // depth
+      { 3, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, 1, RHI_SHADER_STAGE_FRAGMENT }, // shadow map
     };
-    void* lightingSetLayout = backend->createDescriptorSetLayout(lightingBindings, 3);
+    void* lightingSetLayout = backend->createDescriptorSetLayout(lightingBindings, 4);
 
     RHIPipelineDesc lightingPipelineDesc{};
     lightingPipelineDesc.vertexShaderPath     = SHADER_DIR "/fullscreen.vert.spv";
@@ -378,8 +396,8 @@ int main(int argc, char** argv) {
     initDebugUI(renderer, window);
     rg.setProfilingEnabled(true);
 
-    int debugViewMode = 0; // 0 = lit, 1 = albedo, 2 = normal, 3 = depth
-    const char* kDebugViewModes[] = { "Lit", "Albedo", "Normal", "Depth", "BloomBright", "BloomBlur" };
+    int debugViewMode = 0; // 0 = lit, 1 = albedo, 2 = normal, 3 = depth, 6 = shadow map
+    const char* kDebugViewModes[] = { "Lit", "Albedo", "Normal", "Depth", "BloomBright", "BloomBlur", "ShadowMap" };
     GpuHistory gpuHistory;
     bool requestGraphDump = false;
 
@@ -454,6 +472,35 @@ int main(int argc, char** argv) {
           RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1,
                          RHI_FORMAT_RGBA16_FLOAT, RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
 
+        RGResourceHandle shadowMap = rg.createImage("shadowMap", RHI_MEMORY_GPU_ONLY,
+          RHITextureDesc{kShadowMapSize, kShadowMapSize, 1, 1, 1,
+                         RHI_FORMAT_D32_FLOAT, RHI_USAGE_DEPTH_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+
+        const glm::mat4 lightViewProj = computeDirectionalLightViewProj(world.sun, computeWorldBounds(world, registry));
+
+        rg.addPass("ShadowMap", RG_PASS_RASTER,
+          [&](RenderGraph::PassBuilder& b) {
+            shadowMap = b.write(shadowMap, RHI_USAGE_DEPTH_ATTACHMENT);
+          },
+          [&](RGResources&, void* cmd) {
+            backend->bindPipeline(cmd, shadowPipeline);
+
+            for (const ModelInstance& instance : world.instances) {
+              const ModelAsset* asset = registry.find(instance.handle);
+              if (!asset) continue;
+
+              backend->bindVertexBuffer(cmd, asset->vertexBuffer, 0);
+              backend->bindIndexBuffer(cmd, asset->indexBuffer, 0);
+
+              for (const Mesh& mesh : asset->submeshes) {
+                ShadowPC pc{ lightViewProj * (instance.transform * mesh.transform) };
+                backend->pushConstants(cmd, shadowPipeline, RHI_SHADER_STAGE_VERTEX, 0, sizeof(pc), &pc);
+                backend->drawIndexed(cmd, mesh.indexCount, 1, mesh.firstIndex, 0, 0);
+              }
+            }
+          }
+        );
+
         rg.addPass("GBuffer", RG_PASS_RASTER,
           [&](RenderGraph::PassBuilder& b) {
             gAlbedo = b.write(gAlbedo, RHI_USAGE_COLOR_ATTACHMENT);
@@ -492,21 +539,24 @@ int main(int argc, char** argv) {
             gAlbedo   = b.read(gAlbedo,  RHI_USAGE_SAMPLED_TEXTURE);
             gNormal   = b.read(gNormal,  RHI_USAGE_SAMPLED_TEXTURE);
             gDepth    = b.read(gDepth,   RHI_USAGE_SAMPLED_TEXTURE);
+            shadowMap = b.read(shadowMap, RHI_USAGE_SAMPLED_TEXTURE);
             hdrColor  = b.write(hdrColor, RHI_USAGE_COLOR_ATTACHMENT);
           },
           [&](RGResources& res, void* cmd) {
             void* lightingSet = lightingSets[backend->getCurrentFrameIndex()];
-            RHIDescriptorWrite writes[3] = {
-              { 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gAlbedo), gbufferSampler, nullptr, 0, 0 },
-              { 1, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gNormal), gbufferSampler, nullptr, 0, 0 },
-              { 2, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gDepth),  gbufferSampler, nullptr, 0, 0 },
+            RHIDescriptorWrite writes[4] = {
+              { 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gAlbedo),   gbufferSampler, nullptr, 0, 0 },
+              { 1, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gNormal),   gbufferSampler, nullptr, 0, 0 },
+              { 2, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gDepth),    gbufferSampler, nullptr, 0, 0 },
+              { 3, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(shadowMap), gbufferSampler, nullptr, 0, 0 },
             };
-            backend->updateDescriptorSet(lightingSet, writes, 3);
+            backend->updateDescriptorSet(lightingSet, writes, 4);
 
             backend->bindPipeline(cmd, lightingPipeline);
             backend->bindDescriptorSet(cmd, lightingPipeline, 0, lightingSet);
 
             LightingPC pc = makeLightingConstants(world);
+            pc.lightViewProj = lightViewProj;
             backend->pushConstants(cmd, lightingPipeline, RHI_SHADER_STAGE_FRAGMENT, 0, sizeof(pc), &pc);
             backend->draw(cmd, 3, 1, 0, 0);
           }
@@ -572,6 +622,7 @@ int main(int argc, char** argv) {
               case 3:  gDepth      = b.read(gDepth,      RHI_USAGE_SAMPLED_TEXTURE); break;
               case 4:  bloomBright = b.read(bloomBright, RHI_USAGE_SAMPLED_TEXTURE); break;
               case 5:  bloomBlur   = b.read(bloomBlur,   RHI_USAGE_SAMPLED_TEXTURE); break;
+              case 6:  shadowMap   = b.read(shadowMap,   RHI_USAGE_SAMPLED_TEXTURE); break;
               default: hdrFinal    = b.read(hdrFinal,    RHI_USAGE_SAMPLED_TEXTURE); break;
             }
             backbuffer = b.write(backbuffer, RHI_USAGE_COLOR_ATTACHMENT);
@@ -585,6 +636,7 @@ int main(int argc, char** argv) {
               case 3:  source = res.get(gDepth);      sampler = gbufferSampler; break;
               case 4:  source = res.get(bloomBright); sampler = hdrSampler;     break;
               case 5:  source = res.get(bloomBlur);   sampler = hdrSampler;     break;
+              case 6:  source = res.get(shadowMap);   sampler = gbufferSampler; break;
               default: source = res.get(hdrFinal);    sampler = hdrSampler;     break;
             }
 
@@ -730,6 +782,7 @@ int main(int argc, char** argv) {
     backend->destroyDescriptorSetLayout(lightingSetLayout);
 
     backend->destroyPipeline(gbufferPipeline);
+    backend->destroyPipeline(shadowPipeline);
 
     registry.destroyAll(backend);
 

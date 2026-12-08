@@ -8,7 +8,8 @@ layout(set = 0, binding = 0) uniform sampler2D sourceColor;
 layout(push_constant) uniform PushConstants {
   float exposure;
   int debugMode; // 0 = lit, 1 = albedo, 2 = normal, 3 = depth, 4/5 = bloom bright/blur (all
-                 // tonemapped below, same as lit - HDR values just like the final composite)
+                 // tonemapped below, same as lit - HDR values just like the final composite),
+                 // 6 = shadow map (light-space depth, same raw grayscale as mode 3)
 } pc;
 
 void main() {
@@ -23,7 +24,7 @@ void main() {
     outColor = vec4(len > 1e-4 ? n / len * 0.5 + 0.5 : vec3(0.0), 1.0);
     return;
   }
-  if (pc.debugMode == 3) {
+  if (pc.debugMode == 3 || pc.debugMode == 6) {
     outColor = vec4(vec3(texture(sourceColor, inUv).r), 1.0);
     return;
   }

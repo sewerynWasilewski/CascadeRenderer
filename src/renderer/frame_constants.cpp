@@ -1,6 +1,9 @@
 #include "frame_constants.h"
 
 #include <glm/gtc/matrix_access.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+
+#include <algorithm>
 
 SceneBounds computeSceneBounds(const Scene& scene) {
   if (scene.vertices.empty()) return SceneBounds{};
@@ -58,4 +61,17 @@ bool frustumContainsSphere(const Frustum& frustum, const glm::vec3& center, floa
     if (glm::dot(glm::vec3(plane), center) + plane.w < -radius) return false;
   }
   return true;
+}
+
+glm::mat4 computeDirectionalLightViewProj(const DirectionalLight& light, const SceneBounds& bounds) {
+  const glm::vec3 lightDir = glm::normalize(light.direction);
+  const glm::vec3 up       = std::abs(lightDir.y) < 0.99f ? glm::vec3(0.0f, 1.0f, 0.0f) : glm::vec3(0.0f, 0.0f, 1.0f);
+  const glm::vec3 eye      = bounds.center - lightDir * bounds.radius * 2.0f;
+  const glm::mat4 view     = glm::lookAt(eye, bounds.center, up);
+
+  const float r = std::max(bounds.radius, 1e-3f);
+  glm::mat4 proj = glm::ortho(-r, r, -r, r, 0.01f, r * 4.0f);
+  proj[1][1] *= -1.0f;
+
+  return proj * view;
 }
