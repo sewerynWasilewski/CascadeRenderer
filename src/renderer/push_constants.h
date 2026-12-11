@@ -24,6 +24,13 @@ struct LightingPC {
   glm::vec4 ambient;
 };
 
+struct GPULightData {
+  glm::vec4 positionAndRange;   // xyz = position, w = range
+  glm::vec4 directionAndType;   // xyz = direction, w = (float)type
+  glm::vec4 colorAndIntensity;  // rgb = color, w = intensity
+  glm::vec4 coneAngles;         // x = cos(inner), y = cos(outer)
+};
+
 struct PresentPC {
   float exposure;
   i32   debugMode; // 0 = lit, 1 = albedo, 2 = normal, 3 = depth, 4/5 = bloom bright/blur
@@ -49,6 +56,7 @@ static_assert(offsetof(LightingPC, lightDirToLight) == 128);
 static_assert(offsetof(LightingPC, lightColorIntensity) == 144);
 static_assert(offsetof(LightingPC, cameraPosition) == 160);
 static_assert(offsetof(LightingPC, ambient) == 176);
+static_assert(sizeof(GPULightData) == 64);
 
 static_assert(std::is_standard_layout_v<PresentPC>);
 static_assert(sizeof(PresentPC) == 8);
