@@ -69,6 +69,8 @@ struct ModelAsset {
 
   void* vertexBuffer = nullptr;
   void* indexBuffer  = nullptr;
+  RHIMemoryBlock vertexMemBlock = {}; 
+  RHIMemoryBlock indexMemBlock = {}; 
   std::vector<Mesh> submeshes;
 };
 
