@@ -4,6 +4,7 @@ set(RENDERER_SOURCES
   renderer/model_loader.cpp
   renderer/model_registry.cpp
   renderer/light_registry.cpp
+  renderer/texture_atlas.cpp
   renderer/renderer.cpp
   renderer/shader_loader.cpp
   rg/RenderGraph.cpp
