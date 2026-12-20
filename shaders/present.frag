@@ -7,9 +7,8 @@ layout(set = 0, binding = 0) uniform sampler2D sourceColor;
 
 layout(push_constant) uniform PushConstants {
   float exposure;
-  int debugMode; // 0 = lit, 1 = albedo, 2 = normal, 3 = depth, 4/5 = bloom bright/blur (all
-                 // tonemapped below, same as lit - HDR values just like the final composite),
-                 // 6 = shadow map (light-space depth, same raw grayscale as mode 3)
+  int debugMode; // 0 = lit, 1 = albedo, 2 = normal, 3/6/7 = depth/shadow map/shadow atlas,
+                 // 4/5 = bloom bright/blur (tonemapped below, same as lit)
 } pc;
 
 void main() {
@@ -26,6 +25,13 @@ void main() {
   }
   if (pc.debugMode == 3 || pc.debugMode == 6) {
     outColor = vec4(vec3(texture(sourceColor, inUv).r), 1.0);
+    return;
+  }
+  if (pc.debugMode == 7) {
+    // Perspective depth packs almost the whole [near,far] range into values just under 1.0 -
+    // pow() pulls that back into a visible range for debugging (shadow sampling elsewhere
+    // compares raw depth directly, so this is display-only).
+    outColor = vec4(vec3(pow(texture(sourceColor, inUv).r, 64.0)), 1.0);
     return;
   }
 

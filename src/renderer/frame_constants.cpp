@@ -93,7 +93,7 @@ glm::mat4 computeSpotLightViewProj(const Light& light) {
   const glm::vec3 lightDir = glm::normalize(light.direction);
   const float     fovY     = glm::radians(light.outerConeAngleDeg * 2.0f);
   const float     farPlane = std::max(light.range, 1e-3f);
-  return computePerspectiveShadowViewProj(light.position, lightDir, fovY, 0.01f, farPlane);
+  return computePerspectiveShadowViewProj(light.position, lightDir, fovY, farPlane * 0.01f, farPlane);
 }
 
 std::array<glm::mat4, 6> computePointLightViewProj(const Light& light) {
@@ -108,6 +108,6 @@ std::array<glm::mat4, 6> computePointLightViewProj(const Light& light) {
 
   std::array<glm::mat4, 6> result;
   for (int face = 0; face < 6; ++face)
-    result[face] = computePerspectiveShadowViewProj(light.position, kFaceDirections[face], fovY, 0.01f, farPlane);
+    result[face] = computePerspectiveShadowViewProj(light.position, kFaceDirections[face], fovY, farPlane * 0.01f, farPlane);
   return result;
 }

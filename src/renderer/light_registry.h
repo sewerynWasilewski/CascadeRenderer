@@ -17,6 +17,11 @@ public:
 
   const Light* find(LightHandle handle) const;
   const std::vector<Light>& lights() const { return mLights; }
+  std::vector<Light>&       lights()       { return mLights; }
+
+  void* buffer() const { return mBuffer; }
+  u32   bufferSize() const { return mBufferSize; }
+  u32   count() const { return static_cast<u32>(mLights.size()); }
 
 private:
   std::vector<Light> mLights;

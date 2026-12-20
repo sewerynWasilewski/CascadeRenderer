@@ -31,15 +31,13 @@ void LightRegistry::remove(LightHandle handle){
 }
 
 void LightRegistry::upload(IRHIBackend* backend){
-  if(mLights.empty()) return; 
-
   std::vector<GPULightData> lightData;
   lightData.reserve(mLights.size());
 
   for(const Light& l : mLights) {
-    lightData.push_back({ 
-      .positionAndRange  = glm::vec4(l.position, l.range), 
-      .directionAndType  = glm::vec4(l.direction, static_cast<u32>(l.type)), 
+    lightData.push_back({
+      .positionAndRange  = glm::vec4(l.position, l.range),
+      .directionAndType  = glm::vec4(l.direction, static_cast<u32>(l.type)),
       .colorAndIntensity = glm::vec4(l.color, l.intensity),
       .coneAngles = glm::vec4(glm::cos(glm::radians(l.innerConeAngleDeg)), glm::cos(glm::radians(l.outerConeAngleDeg)), 0, 0),
     });
@@ -47,19 +45,24 @@ void LightRegistry::upload(IRHIBackend* backend){
 
   // TO DO: model_registry.cpp uses similar code to upload buffer think about utility file
 
-  if(lightData.size() * sizeof(GPULightData) > mBufferSize){
+  // Keep at least one slot allocated (even with zero lights) so buffer()/bufferSize() are
+  // never null - RenderGraph import and descriptor bindings always need a valid buffer.
+  const u32 requiredSize = static_cast<u32>(std::max<size_t>(lightData.size(), 1) * sizeof(GPULightData));
+
+  if(requiredSize > mBufferSize){
     backend->destroyBuffer(mBuffer);
-    const u32 size = lightData.size() * sizeof(GPULightData); 
-    mBuffer = backend->createBuffer(RHIBufferDesc{.size = size, .usage = RHI_USAGE_STORAGE_BUFFER});
-    mBufferSize = size;
+    mBuffer = backend->createBuffer(RHIBufferDesc{.size = requiredSize, .usage = RHI_USAGE_STORAGE_BUFFER});
+    mBufferSize = requiredSize;
     const RHIMemoryRequirements req = backend->getMemoryRequirements(mBuffer, RHI_RESOURCE_BUFFER);
     mMemoryBlock = backend->allocatePool(req.size, RHI_MEMORY_CPU_TO_GPU);
     backend->bindMemory(mBuffer, RHI_RESOURCE_BUFFER, mMemoryBlock, 0);
   }
 
-  void* mapped = backend->map(mMemoryBlock);
-  std::memcpy(mapped, lightData.data(), lightData.size() * sizeof(GPULightData));
-  backend->unmap(mMemoryBlock);
+  if (!lightData.empty()) {
+    void* mapped = backend->map(mMemoryBlock);
+    std::memcpy(mapped, lightData.data(), lightData.size() * sizeof(GPULightData));
+    backend->unmap(mMemoryBlock);
+  }
 }
 
 void LightRegistry::destroyAll(IRHIBackend* backend){ 
