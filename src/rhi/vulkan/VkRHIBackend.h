@@ -44,6 +44,7 @@ public:
   void emitBarrier(const RHIBarrierInfo& info, void* cmdBuf) override;
   void beginPass(void* cmdBuf, RHIPassType type, void* const* colorAttachments, u32 colorAttachmentCount, void* depthAttachment, const RHIRect* renderArea = nullptr) override;
   void endPass(void* cmdBuf) override;
+  void setViewport(void* cmdBuf, RHIRect rect) override;
   void pushDebugLabel(void* cmdBuf, const char* name) override;
   void popDebugLabel(void* cmdBuf) override;
   void* createSampler(const RHISamplerDesc& desc) override;

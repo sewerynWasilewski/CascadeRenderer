@@ -71,6 +71,11 @@ RGResourceHandle RenderGraph::PassBuilder::read(RGResourceHandle handle, RHIUsag
   return handle;
 }
 
+void RenderGraph::PassBuilder::setRenderArea(RHIRect rect) {
+  mRG.mPasses[mPassId].render_area     = rect;
+  mRG.mPasses[mPassId].has_render_area = true;
+}
+
 RGResourceHandle RenderGraph::createImpl(const char* name, RHIMemoryType memoryType, RHIResourceDesc desc){
   const u32 id = registerResource(name, memoryType, RG_RESOURCE_TRANSIENT, desc);
 
@@ -711,7 +716,8 @@ void RenderGraph::execute(void* cmdBuf) {
 
     if (mProfilingEnabled) mBackend->writeTimestamp(cmdBuf, mQueryPool, queryBase + gi * 2, true);
     mBackend->pushDebugLabel(cmdBuf, pass.name);
-    mBackend->beginPass(cmdBuf, rhiType, colorAttachments, colorAttachmentCount, depthAttachment);
+    mBackend->beginPass(cmdBuf, rhiType, colorAttachments, colorAttachmentCount, depthAttachment,
+                         pass.has_render_area ? &pass.render_area : nullptr);
     RGResources res(*this);
     mExecutors[passId]->execute(res, cmdBuf);
     mBackend->endPass(cmdBuf);

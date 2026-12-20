@@ -21,6 +21,8 @@ struct RGPassData {
   u32           global_index; // position in topological order - set by compile()
   u32           first_barrier; // index into RenderGraph::mBarriers - set by allocate()
   u32           barrier_count; // set by allocate()
+  RHIRect       render_area;      // valid only if has_render_area - set by PassBuilder::setRenderArea()
+  bool          has_render_area = false;
 };
 
 // Logical resource metadata.

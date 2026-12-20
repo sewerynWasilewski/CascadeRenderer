@@ -68,3 +68,29 @@ TEST_CASE("Renderer::buildGraph keeps the external backbuffer rendered into") {
   }
   CHECK(presentWritesExternal);
 }
+
+TEST_CASE("PassBuilder::setRenderArea records the render area on the pass") {
+  MockBackend backend;
+  RenderGraph rg;
+  rg.setBackend(&backend);
+
+  RGResourceHandle img = rg.createImage("img", RHI_MEMORY_GPU_ONLY,
+    RHITextureDesc{64, 64, 1, 1, 1, RHI_FORMAT_RGBA8_UNORM, RHI_USAGE_COLOR_ATTACHMENT});
+
+  rg.addPass("Tile", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+    [&](RenderGraph::PassBuilder& b) {
+      img = b.write(img, RHI_USAGE_COLOR_ATTACHMENT);
+      b.setRenderArea(RHIRect{8, 16, 24, 32});
+    },
+    [](RGResources&, void*) {});
+
+  rg.compile();
+
+  REQUIRE(rg.passes().size() == 1);
+  const RGPassData& pass = rg.passes()[0];
+  REQUIRE(pass.has_render_area);
+  CHECK(pass.render_area.x      == 8);
+  CHECK(pass.render_area.y      == 16);
+  CHECK(pass.render_area.width  == 24);
+  CHECK(pass.render_area.height == 32);
+}

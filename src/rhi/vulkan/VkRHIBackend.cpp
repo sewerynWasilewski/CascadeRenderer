@@ -1112,6 +1112,25 @@ void VkRHIBackend::endPass(void* cmdBuf) {
   }
 }
 
+void VkRHIBackend::setViewport(void* cmdBuf, RHIRect rect) {
+  VkCommandBuffer commandBuffer = static_cast<VkCommandBuffer>(cmdBuf);
+  assert(commandBuffer != VK_NULL_HANDLE && "setViewport: caller must pass the command buffer it is recording into");
+
+  VkViewport viewport{};
+  viewport.x        = static_cast<float>(rect.x);
+  viewport.y        = static_cast<float>(rect.y);
+  viewport.width    = static_cast<float>(rect.width);
+  viewport.height   = static_cast<float>(rect.height);
+  viewport.minDepth = 0.0f;
+  viewport.maxDepth = 1.0f;
+  vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
+
+  VkRect2D scissor{};
+  scissor.offset = { static_cast<i32>(rect.x), static_cast<i32>(rect.y) };
+  scissor.extent = { rect.width, rect.height };
+  vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
+}
+
 void VkRHIBackend::pushDebugLabel(void* cmdBuf, const char* name) {
   if (!enableValidationLayers) return;
   CmdBeginDebugUtilsLabelEXT(mInstance, static_cast<VkCommandBuffer>(cmdBuf), name);

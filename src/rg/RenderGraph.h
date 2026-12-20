@@ -57,8 +57,10 @@ public:
     PassBuilder& operator=(const PassBuilder&) = delete;
     PassBuilder& operator=(PassBuilder&&) noexcept = delete;
 
-    RGResourceHandle write(RGResourceHandle handle, RHIUsage usage); 
-    RGResourceHandle read(RGResourceHandle handle, RHIUsage usage); 
+    RGResourceHandle write(RGResourceHandle handle, RHIUsage usage);
+    RGResourceHandle read(RGResourceHandle handle, RHIUsage usage);
+
+    void setRenderArea(RHIRect rect);
 
   private:
     PassBuilder(RenderGraph& rg, u32 passId)
@@ -88,6 +90,7 @@ public:
   const std::vector<RGBarrier>& barriers() const { return mBarriers; }
   const std::vector<RGResourceData>& resources() const { return mResources; }
   const std::vector<void*>& gpuHandles()   const { return mGPUHandles; }
+  const std::vector<RGPassData>& passes()  const { return mPasses; }
 #endif
 
   void compile(); 

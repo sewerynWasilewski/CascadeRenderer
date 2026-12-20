@@ -38,6 +38,9 @@ struct IRHIBackend {
   virtual void beginPass(void* cmdBuf, RHIPassType type, void* const* colorAttachments, u32 colorAttachmentCount, void* depthAttachment, const RHIRect* renderArea = nullptr) = 0;
   virtual void endPass(void* cmdBuf) = 0;
 
+  // Callable multiple times within one beginPass()/endPass().
+  virtual void setViewport(void* cmdBuf, RHIRect rect) = 0;
+
   // GPU debugger labels (Xcode GPU Frame Capture, RenderDoc, etc.) - no-ops if the backend
   // has no debug-label extension loaded (e.g. release builds without validation layers).
   virtual void pushDebugLabel(void* cmdBuf, const char* name) = 0;
