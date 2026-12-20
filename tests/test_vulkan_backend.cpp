@@ -6,7 +6,10 @@
 
 #include "doctest/doctest.h"
 #include "rg/RenderGraph.h"
+#include "renderer/push_constants.h"
 #include "rhi/vulkan/VkRHIBackend.h"
+
+#include <glm/gtc/matrix_transform.hpp>
 
 #include <cstring>
 
@@ -342,6 +345,130 @@ TEST_CASE("RenderGraph barriers an imported buffer between a compute write and a
   backend.destroyDescriptorSetLayout(setLayout);
   backend.freePool(block);
   backend.destroyBuffer(buffer);
+}
+
+namespace {
+
+struct TestBuffer {
+  void*          handle = nullptr;
+  RHIMemoryBlock block;
+};
+
+TestBuffer createHostVisibleBuffer(VkRHIBackend& backend, u64 size, u32 usage) {
+  TestBuffer buf;
+  buf.handle = backend.createBuffer(RHIBufferDesc{size, usage});
+  const RHIMemoryRequirements req = backend.getMemoryRequirements(buf.handle, RHI_RESOURCE_BUFFER);
+  buf.block = backend.allocatePool(req.size, RHI_MEMORY_CPU_TO_GPU);
+  backend.bindMemory(buf.handle, RHI_RESOURCE_BUFFER, buf.block, 0);
+  return buf;
+}
+
+} // namespace
+
+// Validates cull_lights.comp's frustum-plane test directly, independent of RenderGraph: one
+// tile sized to cover the whole screen, so the tile's frustum equals the camera's full
+// frustum. A point light deep on-axis must be included, one 180 degrees behind the camera
+// (well outside any FOV < 180) must be excluded, and a directional light at the exact same
+// in-frustum position as the included light must still be skipped (see ideas.md #20).
+TEST_CASE("cull_lights.comp includes in-frustum lights and skips out-of-frustum/directional ones") {
+  VkRHIBackend backend;
+
+  constexpr u32 kScreenSize       = 64;
+  constexpr u32 kTileSize         = 64; // one tile == the whole screen
+  constexpr u32 kTilesX = 1, kTilesY = 1;
+  constexpr u32 kMaxLightsPerTile = 8;
+  constexpr u32 kLightCount       = 3;
+
+  const glm::vec3 eye(0.0f, 0.0f, 0.0f);
+  const glm::mat4 view = glm::lookAt(eye, glm::vec3(0.0f, 0.0f, -1.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+  glm::mat4 proj = glm::perspective(glm::radians(90.0f), 1.0f, 0.1f, 100.0f);
+  proj[1][1] *= -1.0f; // same Vulkan NDC-Y correction PerspectiveCamera applies
+  const glm::mat4 invViewProj = glm::inverse(proj * view);
+
+  GPULightData lights[kLightCount] = {
+    { glm::vec4(0.0f, 0.0f, -10.0f, 5.0f), glm::vec4(0.0f, 0.0f, 0.0f, 1.0f), glm::vec4(1.0f), glm::vec4(1.0f, 0.0f, 0.0f, 0.0f) }, // 0: on-axis, in front - include
+    { glm::vec4(0.0f, 0.0f,  10.0f, 5.0f), glm::vec4(0.0f, 0.0f, 0.0f, 1.0f), glm::vec4(1.0f), glm::vec4(1.0f, 0.0f, 0.0f, 0.0f) }, // 1: behind the camera - exclude
+    { glm::vec4(0.0f, 0.0f, -10.0f, 5.0f), glm::vec4(0.0f,-1.0f, 0.0f, 0.0f), glm::vec4(1.0f), glm::vec4(1.0f, 0.0f, 0.0f, 0.0f) }, // 2: directional, same spot as #0 - skipped by type
+  };
+
+  TestBuffer lightsBuf  = createHostVisibleBuffer(backend, sizeof(lights), RHI_USAGE_STORAGE_BUFFER);
+  void* mappedLights = backend.map(lightsBuf.block);
+  std::memcpy(mappedLights, lights, sizeof(lights));
+  backend.unmap(lightsBuf.block);
+
+  const u32 tileCount = kTilesX * kTilesY;
+  TestBuffer countsBuf  = createHostVisibleBuffer(backend, tileCount * sizeof(u32), RHI_USAGE_STORAGE_BUFFER);
+  TestBuffer indicesBuf = createHostVisibleBuffer(backend, tileCount * kMaxLightsPerTile * sizeof(u32), RHI_USAGE_STORAGE_BUFFER);
+
+  RHIDescriptorBinding bindings[3] = {
+    {0, RHI_DESCRIPTOR_STORAGE_BUFFER, 1, RHI_SHADER_STAGE_COMPUTE},
+    {1, RHI_DESCRIPTOR_STORAGE_BUFFER, 1, RHI_SHADER_STAGE_COMPUTE},
+    {2, RHI_DESCRIPTOR_STORAGE_BUFFER, 1, RHI_SHADER_STAGE_COMPUTE},
+  };
+  void* setLayout = backend.createDescriptorSetLayout(bindings, 3);
+
+  RHIComputePipelineDesc pipelineDesc{};
+  pipelineDesc.shaderPath          = SHADER_DIR "/cull_lights.comp.spv";
+  pipelineDesc.pushConstantSize    = sizeof(LightCullPC);
+  pipelineDesc.descriptorSetLayout = setLayout;
+  void* pipeline = backend.createComputePipeline(pipelineDesc);
+
+  void* set = backend.allocateDescriptorSet(setLayout);
+  RHIDescriptorWrite writes[3] = {
+    {0, RHI_DESCRIPTOR_STORAGE_BUFFER, nullptr, nullptr, lightsBuf.handle,  0, sizeof(lights)},
+    {1, RHI_DESCRIPTOR_STORAGE_BUFFER, nullptr, nullptr, countsBuf.handle,  0, tileCount * sizeof(u32)},
+    {2, RHI_DESCRIPTOR_STORAGE_BUFFER, nullptr, nullptr, indicesBuf.handle, 0, tileCount * kMaxLightsPerTile * sizeof(u32)},
+  };
+  backend.updateDescriptorSet(set, writes, 3);
+
+  LightCullPC pc{};
+  pc.invViewProj    = invViewProj;
+  pc.cameraPosition = glm::vec4(eye, 1.0f);
+  pc.tileGrid        = glm::uvec4(kTilesX, kTilesY, kTileSize, kMaxLightsPerTile);
+  pc.screenAndLights = glm::uvec4(kScreenSize, kScreenSize, kLightCount, 0u);
+
+  VkCommandBuffer cmd = static_cast<VkCommandBuffer>(backend.getCurrentCommandBuffer());
+  VkCommandBufferBeginInfo beginInfo{};
+  beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+  beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  REQUIRE(vkBeginCommandBuffer(cmd, &beginInfo) == VK_SUCCESS);
+
+  backend.bindPipeline(cmd, pipeline);
+  backend.bindDescriptorSet(cmd, pipeline, 0, set);
+  backend.pushConstants(cmd, pipeline, RHI_SHADER_STAGE_COMPUTE, 0, sizeof(pc), &pc);
+  backend.dispatch(cmd, 1, 1, 1); // ceil(1/8) groups of local_size 8x8 covers the single tile
+
+  REQUIRE(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+
+  const auto* handles = static_cast<const VkRHINativeHandles*>(backend.getNativeHandles());
+  VkSubmitInfo submitInfo{};
+  submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  submitInfo.commandBufferCount = 1;
+  submitInfo.pCommandBuffers    = &cmd;
+  REQUIRE(vkQueueSubmit(handles->queue, 1, &submitInfo, VK_NULL_HANDLE) == VK_SUCCESS);
+  vkQueueWaitIdle(handles->queue);
+
+  u32 count = 0;
+  void* mappedCounts = backend.map(countsBuf.block);
+  std::memcpy(&count, mappedCounts, sizeof(u32));
+  backend.unmap(countsBuf.block);
+  CHECK(count == 1u);
+
+  u32 indices[kMaxLightsPerTile] = {};
+  void* mappedIndices = backend.map(indicesBuf.block);
+  std::memcpy(indices, mappedIndices, sizeof(indices));
+  backend.unmap(indicesBuf.block);
+  CHECK(indices[0] == 0u); // only light #0 (in-frustum point light) should be present
+
+  backend.freeDescriptorSet(set);
+  backend.destroyPipeline(pipeline);
+  backend.destroyDescriptorSetLayout(setLayout);
+  backend.freePool(lightsBuf.block);
+  backend.destroyBuffer(lightsBuf.handle);
+  backend.freePool(countsBuf.block);
+  backend.destroyBuffer(countsBuf.handle);
+  backend.freePool(indicesBuf.block);
+  backend.destroyBuffer(indicesBuf.handle);
 }
 
 #endif // RENDERER_VULKAN

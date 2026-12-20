@@ -31,6 +31,13 @@ struct GPULightData {
   glm::vec4 coneAngles;         // x = cos(inner), y = cos(outer)
 };
 
+struct LightCullPC {
+  glm::mat4  invViewProj;
+  glm::vec4  cameraPosition;   // xyz = world-space eye
+  glm::uvec4 tileGrid;         // x = tilesX, y = tilesY, z = tileSizePx, w = maxLightsPerTile
+  glm::uvec4 screenAndLights;  // x = screenWidth, y = screenHeight, z = lightCount, w unused
+};
+
 struct PresentPC {
   float exposure;
   i32   debugMode; // 0 = lit, 1 = albedo, 2 = normal, 3 = depth, 4/5 = bloom bright/blur
@@ -38,6 +45,7 @@ struct PresentPC {
 
 static_assert(sizeof(glm::mat4) == 64, "glm::mat4 must be 16 tightly packed floats");
 static_assert(sizeof(glm::vec4) == 16, "glm::vec4 must be 4 tightly packed floats");
+static_assert(sizeof(glm::uvec4) == 16, "glm::uvec4 must be 4 tightly packed u32s");
 
 static_assert(std::is_standard_layout_v<GbufferPC>);
 static_assert(sizeof(GbufferPC) == 128);
@@ -57,6 +65,13 @@ static_assert(offsetof(LightingPC, lightColorIntensity) == 144);
 static_assert(offsetof(LightingPC, cameraPosition) == 160);
 static_assert(offsetof(LightingPC, ambient) == 176);
 static_assert(sizeof(GPULightData) == 64);
+
+static_assert(std::is_standard_layout_v<LightCullPC>);
+static_assert(sizeof(LightCullPC) == 112);
+static_assert(offsetof(LightCullPC, invViewProj)     == 0);
+static_assert(offsetof(LightCullPC, cameraPosition)  == 64);
+static_assert(offsetof(LightCullPC, tileGrid)        == 80);
+static_assert(offsetof(LightCullPC, screenAndLights) == 96);
 
 static_assert(std::is_standard_layout_v<PresentPC>);
 static_assert(sizeof(PresentPC) == 8);
