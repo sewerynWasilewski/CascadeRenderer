@@ -19,8 +19,10 @@
 
 #include "rg/RenderGraph.h"
 #include "renderer/frame_constants.h"
+#include "renderer/light_registry.h"
 #include "renderer/model_loader.h"
 #include "renderer/model_registry.h"
+#include "renderer/texture_atlas.h"
 
 #include "app/debug_ui.h"
 #include "app/gpu_profiler_ui.h"
@@ -135,6 +137,60 @@ void drawScenePanel(World& world, ModelRegistry& registry, std::vector<ModelHand
   }
 }
 
+void drawLightPanel(LightRegistry& lightRegistry, std::vector<LightHandle>& removeRequested) {
+  ImGui::Text("Lights: %u", lightRegistry.count());
+
+  if (ImGui::Button("Add Point")) {
+    lightRegistry.add(LightType::Point, glm::vec3(0.0f, 2.0f, 0.0f), glm::vec3(0.0f, -1.0f, 0.0f),
+                       glm::vec3(1.0f, 1.0f, 1.0f), 1.0f, 8.0f);
+  }
+  ImGui::SameLine();
+  if (ImGui::Button("Add Spot")) {
+    lightRegistry.add(LightType::Spot, glm::vec3(0.0f, 2.0f, 0.0f), glm::vec3(0.0f, -1.0f, 0.0f),
+                       glm::vec3(1.0f, 1.0f, 1.0f), 1.0f, 8.0f, 20.0f, 30.0f);
+  }
+
+  ImGui::Separator();
+  for (Light& light : lightRegistry.lights()) {
+    ImGui::PushID(static_cast<int>(light.handle.id));
+
+    const char* typeName = light.type == LightType::Point ? "Point" : light.type == LightType::Spot ? "Spot" : "Directional";
+    ImGui::Text("%s #%u", typeName, light.handle.id);
+    ImGui::SameLine();
+    if (ImGui::Button("Remove")) removeRequested.push_back(light.handle);
+
+    ImGui::DragFloat3("Position", &light.position.x, 0.05f);
+    ImGui::ColorEdit3("Color", &light.color.x);
+    ImGui::DragFloat("Intensity", &light.intensity, 0.01f, 0.0f, 100.0f);
+    ImGui::DragFloat("Range", &light.range, 0.05f, 0.01f, 1000.0f);
+
+    if (light.type == LightType::Spot) {
+      // Yaw/pitch, same convention as PerspectiveCamera::forward() - aim it like a flashlight
+      // instead of typing a raw direction vector.
+      const glm::vec3 dirNorm = glm::normalize(light.direction);
+      float yaw   = glm::degrees(std::atan2(dirNorm.z, dirNorm.x));
+      float pitch = glm::degrees(std::asin(glm::clamp(dirNorm.y, -1.0f, 1.0f)));
+
+      bool aimChanged = ImGui::DragFloat("Yaw", &yaw, 0.5f);
+      aimChanged |= ImGui::DragFloat("Pitch", &pitch, 0.5f, -89.0f, 89.0f);
+      if (aimChanged) {
+        const float yawRad   = glm::radians(yaw);
+        const float pitchRad = glm::radians(pitch);
+        const float cosPitch = std::cos(pitchRad);
+        light.direction = glm::normalize(glm::vec3(std::cos(yawRad) * cosPitch,
+                                                     std::sin(pitchRad),
+                                                     std::sin(yawRad) * cosPitch));
+      }
+
+      ImGui::DragFloat("Inner cone (deg)", &light.innerConeAngleDeg, 0.5f, 0.0f, 89.0f);
+      ImGui::DragFloat("Outer cone (deg)", &light.outerConeAngleDeg, 0.5f, 0.0f, 89.0f);
+    }
+
+    ImGui::Separator();
+    ImGui::PopID();
+  }
+}
+
 // One quad (4 vertices, CCW as seen from outside) per cube face, with a correct
 // per-face normal - dedicated vertices per face (24, not 8) so each face gets flat
 // shading instead of blended corner normals.
@@ -195,6 +251,39 @@ std::vector<void*> allocatePerFrameSets(IRHIBackend* backend, void* layout, u32 
 
 void freePerFrameSets(IRHIBackend* backend, const std::vector<void*>& sets) {
   for (void* set : sets) backend->freeDescriptorSet(set);
+}
+
+// Grow-only storage buffer rebuilt from CPU data every frame - same pattern as LightRegistry's
+// own buffer, for data (like per-light shadow matrices) that isn't owned by a registry.
+struct GrowableBuffer {
+  void*          handle   = nullptr;
+  u32            capacity = 0;
+  RHIMemoryBlock block{};
+};
+
+void uploadToGrowableBuffer(IRHIBackend* backend, GrowableBuffer& buf, const void* data, u32 size) {
+  const u32 required = std::max(size, 1u);
+  if (required > buf.capacity) {
+    if (buf.handle) backend->destroyBuffer(buf.handle);
+    if (buf.capacity > 0) backend->freePool(buf.block);
+    buf.handle = backend->createBuffer(RHIBufferDesc{required, RHI_USAGE_STORAGE_BUFFER});
+    const RHIMemoryRequirements req = backend->getMemoryRequirements(buf.handle, RHI_RESOURCE_BUFFER);
+    buf.block = backend->allocatePool(req.size, RHI_MEMORY_CPU_TO_GPU);
+    backend->bindMemory(buf.handle, RHI_RESOURCE_BUFFER, buf.block, 0);
+    buf.capacity = required;
+  }
+  if (size > 0) {
+    void* mapped = backend->map(buf.block);
+    std::memcpy(mapped, data, size);
+    backend->unmap(buf.block);
+  }
+}
+
+void destroyGrowableBuffer(IRHIBackend* backend, GrowableBuffer& buf) {
+  if (buf.handle) backend->destroyBuffer(buf.handle);
+  if (buf.capacity > 0) backend->freePool(buf.block);
+  buf.handle = nullptr;
+  buf.capacity = 0;
 }
 
 constexpr u32 kShadowMapSize = 2048;
@@ -258,6 +347,17 @@ int main(int argc, char** argv) {
       world.instances.push_back(ModelInstance{ handle, glm::mat4(1.0f), true });
     }
 
+    // Not wired into lighting.frag yet (see push to multi-light support) - one hardcoded
+    // point light so LightCull has something real to cull against.
+    LightRegistry lightRegistry;
+    lightRegistry.add(LightType::Point, glm::vec3(1.0f, 2.0f, 0.0f), glm::vec3(0.0f, -1.0f, 0.0f),
+                       glm::vec3(1.0f, 0.9f, 0.7f), 3.0f, 8.0f);
+
+    // Shared shadow atlas for point/spot lights - directional still has its own dedicated
+    // shadowMap below. Point lights need 6 tiles (cube faces), spot lights need 1.
+    TextureAtlas shadowAtlas;
+    GrowableBuffer shadowInfoBuffer; // GPUShadowInfo[], parallel-indexed with lightRegistry.lights()
+
     const RHIVertexAttribute cubeAttributes[3] = {
       { 0, offsetof(Vertex, position), RHI_VERTEX_FLOAT3 },
       { 1, offsetof(Vertex, normal),   RHI_VERTEX_FLOAT3 },
@@ -293,14 +393,37 @@ int main(int argc, char** argv) {
     shadowPipelineDesc.vertexStride         = sizeof(Vertex);
     void* shadowPipeline = backend->createPipeline(shadowPipelineDesc);
 
+    // Light cull pass: one compute invocation per screen tile, builds per-tile light lists
+    // for Lighting to consume later (not wired into lighting.frag yet - see ideas.md #20).
+    constexpr u32 kTileSizePx       = 16;
+    constexpr u32 kMaxLightsPerTile = 64;
+
+    RHIDescriptorBinding cullBindings[3] = {
+      { 0, RHI_DESCRIPTOR_STORAGE_BUFFER, 1, RHI_SHADER_STAGE_COMPUTE }, // lights
+      { 1, RHI_DESCRIPTOR_STORAGE_BUFFER, 1, RHI_SHADER_STAGE_COMPUTE }, // light counts
+      { 2, RHI_DESCRIPTOR_STORAGE_BUFFER, 1, RHI_SHADER_STAGE_COMPUTE }, // light indices
+    };
+    void* cullSetLayout = backend->createDescriptorSetLayout(cullBindings, 3);
+
+    RHIComputePipelineDesc cullPipelineDesc{};
+    cullPipelineDesc.shaderPath          = SHADER_DIR "/cull_lights.comp.spv";
+    cullPipelineDesc.pushConstantSize    = sizeof(LightCullPC);
+    cullPipelineDesc.descriptorSetLayout = cullSetLayout;
+    void* cullPipeline = backend->createComputePipeline(cullPipelineDesc);
+
     // Lighting pass: fullscreen triangle, samples the GBuffer + shadow map, writes HDR color
-    RHIDescriptorBinding lightingBindings[4] = {
+    RHIDescriptorBinding lightingBindings[9] = {
       { 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, 1, RHI_SHADER_STAGE_FRAGMENT }, // albedo
       { 1, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, 1, RHI_SHADER_STAGE_FRAGMENT }, // normal
       { 2, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, 1, RHI_SHADER_STAGE_FRAGMENT }, // depth
-      { 3, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, 1, RHI_SHADER_STAGE_FRAGMENT }, // shadow map
+      { 3, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, 1, RHI_SHADER_STAGE_FRAGMENT }, // shadow map (directional)
+      { 4, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, 1, RHI_SHADER_STAGE_FRAGMENT }, // shadow atlas (point/spot)
+      { 5, RHI_DESCRIPTOR_STORAGE_BUFFER,         1, RHI_SHADER_STAGE_FRAGMENT }, // lights
+      { 6, RHI_DESCRIPTOR_STORAGE_BUFFER,         1, RHI_SHADER_STAGE_FRAGMENT }, // shadow info
+      { 7, RHI_DESCRIPTOR_STORAGE_BUFFER,         1, RHI_SHADER_STAGE_FRAGMENT }, // light counts
+      { 8, RHI_DESCRIPTOR_STORAGE_BUFFER,         1, RHI_SHADER_STAGE_FRAGMENT }, // light indices
     };
-    void* lightingSetLayout = backend->createDescriptorSetLayout(lightingBindings, 4);
+    void* lightingSetLayout = backend->createDescriptorSetLayout(lightingBindings, 9);
 
     RHIPipelineDesc lightingPipelineDesc{};
     lightingPipelineDesc.vertexShaderPath     = SHADER_DIR "/fullscreen.vert.spv";
@@ -317,6 +440,7 @@ int main(int argc, char** argv) {
     // race the other slot's still-pending GPU work (no vkQueueWaitIdle() anymore).
     const u32 framesInFlight = backend->getMaxFramesInFlight();
     std::vector<void*> lightingSets = allocatePerFrameSets(backend, lightingSetLayout, framesInFlight);
+    std::vector<void*> cullSets     = allocatePerFrameSets(backend, cullSetLayout, framesInFlight);
 
     // Point sampling for the GBuffer reads - bilinear would blend unrelated normals/depths at edges.
     void* gbufferSampler = backend->createSampler(RHISamplerDesc{
@@ -396,8 +520,8 @@ int main(int argc, char** argv) {
     initDebugUI(renderer, window);
     rg.setProfilingEnabled(true);
 
-    int debugViewMode = 0; // 0 = lit, 1 = albedo, 2 = normal, 3 = depth, 6 = shadow map
-    const char* kDebugViewModes[] = { "Lit", "Albedo", "Normal", "Depth", "BloomBright", "BloomBlur", "ShadowMap" };
+    int debugViewMode = 0; // 0 = lit, 1 = albedo, 2 = normal, 3 = depth, 6 = shadow map, 7 = shadow atlas
+    const char* kDebugViewModes[] = { "Lit", "Albedo", "Normal", "Depth", "BloomBright", "BloomBlur", "ShadowMap", "ShadowAtlas" };
     GpuHistory gpuHistory;
     bool requestGraphDump = false;
 
@@ -408,6 +532,7 @@ int main(int argc, char** argv) {
     bool loadRequested = false;
     bool cubeRequested = false;
     std::vector<ModelHandle> removeRequested;
+    std::vector<LightHandle> lightRemoveRequested;
 
     uint64_t frameCount = 0;
     double lastTime = glfwGetTime();
@@ -478,6 +603,136 @@ int main(int argc, char** argv) {
 
         const glm::mat4 lightViewProj = computeDirectionalLightViewProj(world.sun, computeWorldBounds(world, registry));
 
+        lightRegistry.upload(backend);
+
+        const u32 tilesX    = (static_cast<u32>(fbWidth)  + kTileSizePx - 1) / kTileSizePx;
+        const u32 tilesY    = (static_cast<u32>(fbHeight) + kTileSizePx - 1) / kTileSizePx;
+        const u32 tileCount = tilesX * tilesY;
+
+        RGResourceHandle lightsBuf = rg.importBuffer("lights", RHI_MEMORY_CPU_TO_GPU,
+          RHIBufferDesc{lightRegistry.bufferSize(), RHI_USAGE_STORAGE_BUFFER}, lightRegistry.buffer());
+        RGResourceHandle lightCounts = rg.createBuffer("lightCounts", RHI_MEMORY_GPU_ONLY,
+          RHIBufferDesc{tileCount * sizeof(u32), RHI_USAGE_STORAGE_BUFFER});
+        RGResourceHandle lightIndices = rg.createBuffer("lightIndices", RHI_MEMORY_GPU_ONLY,
+          RHIBufferDesc{tileCount * kMaxLightsPerTile * sizeof(u32), RHI_USAGE_STORAGE_BUFFER});
+
+        rg.addPass("LightCull", RG_PASS_COMPUTE | RG_PASS_NEVER_CULL,
+          [&](RenderGraph::PassBuilder& b) {
+            lightsBuf    = b.read(lightsBuf, RHI_USAGE_STORAGE_BUFFER);
+            lightCounts  = b.write(lightCounts, RHI_USAGE_STORAGE_BUFFER);
+            lightIndices = b.write(lightIndices, RHI_USAGE_STORAGE_BUFFER);
+          },
+          [&](RGResources& res, void* cmd) {
+            void* cullSet = cullSets[backend->getCurrentFrameIndex()];
+            RHIDescriptorWrite writes[3] = {
+              { 0, RHI_DESCRIPTOR_STORAGE_BUFFER, nullptr, nullptr, res.get(lightsBuf),    0, lightRegistry.bufferSize() },
+              { 1, RHI_DESCRIPTOR_STORAGE_BUFFER, nullptr, nullptr, res.get(lightCounts),  0, tileCount * sizeof(u32) },
+              { 2, RHI_DESCRIPTOR_STORAGE_BUFFER, nullptr, nullptr, res.get(lightIndices), 0, tileCount * kMaxLightsPerTile * sizeof(u32) },
+            };
+            backend->updateDescriptorSet(cullSet, writes, 3);
+
+            backend->bindPipeline(cmd, cullPipeline);
+            backend->bindDescriptorSet(cmd, cullPipeline, 0, cullSet);
+
+            LightCullPC pc{};
+            pc.invViewProj     = glm::inverse(world.camera.viewProjection());
+            pc.cameraPosition  = glm::vec4(world.camera.position(), 1.0f);
+            pc.tileGrid        = glm::uvec4(tilesX, tilesY, kTileSizePx, kMaxLightsPerTile);
+            pc.screenAndLights = glm::uvec4(static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), lightRegistry.count(), 0u);
+            backend->pushConstants(cmd, cullPipeline, RHI_SHADER_STAGE_COMPUTE, 0, sizeof(pc), &pc);
+
+            const u32 groupsX = (tilesX + 7) / 8;
+            const u32 groupsY = (tilesY + 7) / 8;
+            backend->dispatch(cmd, groupsX, groupsY, 1);
+          }
+        );
+
+        // Point/spot shadow atlas: one pass, one draw loop per (light, cube face) tile via setViewport().
+        shadowAtlas.reset();
+
+        struct ShadowCastTask {
+          glm::mat4 viewProj;
+          RHIRect   rect;
+        };
+        std::vector<ShadowCastTask> shadowTasks;
+        shadowTasks.reserve(shadowAtlas.capacity());
+
+        const u32 atlasSizePx = shadowAtlas.textureSize();
+        auto toRHIRect = [atlasSizePx](const AtlasRect& r) {
+          return RHIRect{
+            static_cast<u32>(r.u * atlasSizePx), static_cast<u32>(r.v * atlasSizePx),
+            static_cast<u32>(r.uSize * atlasSizePx), static_cast<u32>(r.vSize * atlasSizePx),
+          };
+        };
+
+        // Parallel-indexed with lightRegistry.lights() - lighting.frag looks up shadowInfos[lightIdx]
+        // for whichever lights LightCull put in a given tile's list.
+        std::vector<GPUShadowInfo> shadowInfos(lightRegistry.lights().size());
+        for (GPUShadowInfo& info : shadowInfos) {
+          for (int face = 0; face < 6; ++face) {
+            info.viewProj[face]  = glm::mat4(1.0f);
+            info.atlasRect[face] = glm::vec4(0.0f);
+          }
+        }
+
+        size_t lightIdx = 0;
+        for (const Light& light : lightRegistry.lights()) {
+          GPUShadowInfo& info = shadowInfos[lightIdx++];
+          if (light.type == LightType::Point) {
+            const std::array<glm::mat4, 6> faces = computePointLightViewProj(light);
+            for (u32 face = 0; face < 6; ++face) {
+              const std::optional<AtlasRect> rect = shadowAtlas.allocate();
+              if (!rect) break; // atlas full this frame - drop remaining shadow casters
+              info.viewProj[face]  = faces[face];
+              info.atlasRect[face] = glm::vec4(rect->u, rect->v, rect->uSize, rect->vSize);
+              shadowTasks.push_back({ faces[face], toRHIRect(*rect) });
+            }
+          } else if (light.type == LightType::Spot) {
+            const std::optional<AtlasRect> rect = shadowAtlas.allocate();
+            if (rect) {
+              info.viewProj[0]  = computeSpotLightViewProj(light);
+              info.atlasRect[0] = glm::vec4(rect->u, rect->v, rect->uSize, rect->vSize);
+              shadowTasks.push_back({ info.viewProj[0], toRHIRect(*rect) });
+            }
+          }
+        }
+
+        uploadToGrowableBuffer(backend, shadowInfoBuffer, shadowInfos.data(),
+                                static_cast<u32>(shadowInfos.size() * sizeof(GPUShadowInfo)));
+        RGResourceHandle shadowInfoBuf = rg.importBuffer("shadowInfo", RHI_MEMORY_CPU_TO_GPU,
+          RHIBufferDesc{shadowInfoBuffer.capacity, RHI_USAGE_STORAGE_BUFFER}, shadowInfoBuffer.handle);
+
+        RGResourceHandle shadowAtlasTex = rg.createImage("shadowAtlasTex", RHI_MEMORY_GPU_ONLY,
+          RHITextureDesc{atlasSizePx, atlasSizePx, 1, 1, 1,
+                         RHI_FORMAT_D32_FLOAT, RHI_USAGE_DEPTH_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+
+        rg.addPass("ShadowAtlas", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+          [&](RenderGraph::PassBuilder& b) {
+            shadowAtlasTex = b.write(shadowAtlasTex, RHI_USAGE_DEPTH_ATTACHMENT);
+          },
+          [&](RGResources&, void* cmd) {
+            backend->bindPipeline(cmd, shadowPipeline);
+
+            for (const ShadowCastTask& task : shadowTasks) {
+              backend->setViewport(cmd, task.rect);
+
+              for (const ModelInstance& instance : world.instances) {
+                const ModelAsset* asset = registry.find(instance.handle);
+                if (!asset) continue;
+
+                backend->bindVertexBuffer(cmd, asset->vertexBuffer, 0);
+                backend->bindIndexBuffer(cmd, asset->indexBuffer, 0);
+
+                for (const Mesh& mesh : asset->submeshes) {
+                  ShadowPC pc{ task.viewProj * (instance.transform * mesh.transform) };
+                  backend->pushConstants(cmd, shadowPipeline, RHI_SHADER_STAGE_VERTEX, 0, sizeof(pc), &pc);
+                  backend->drawIndexed(cmd, mesh.indexCount, 1, mesh.firstIndex, 0, 0);
+                }
+              }
+            }
+          }
+        );
+
         rg.addPass("ShadowMap", RG_PASS_RASTER,
           [&](RenderGraph::PassBuilder& b) {
             shadowMap = b.write(shadowMap, RHI_USAGE_DEPTH_ATTACHMENT);
@@ -536,27 +791,38 @@ int main(int argc, char** argv) {
 
         rg.addPass("Lighting", RG_PASS_RASTER,
           [&](RenderGraph::PassBuilder& b) {
-            gAlbedo   = b.read(gAlbedo,  RHI_USAGE_SAMPLED_TEXTURE);
-            gNormal   = b.read(gNormal,  RHI_USAGE_SAMPLED_TEXTURE);
-            gDepth    = b.read(gDepth,   RHI_USAGE_SAMPLED_TEXTURE);
-            shadowMap = b.read(shadowMap, RHI_USAGE_SAMPLED_TEXTURE);
-            hdrColor  = b.write(hdrColor, RHI_USAGE_COLOR_ATTACHMENT);
+            gAlbedo        = b.read(gAlbedo,        RHI_USAGE_SAMPLED_TEXTURE);
+            gNormal        = b.read(gNormal,        RHI_USAGE_SAMPLED_TEXTURE);
+            gDepth         = b.read(gDepth,         RHI_USAGE_SAMPLED_TEXTURE);
+            shadowMap      = b.read(shadowMap,      RHI_USAGE_SAMPLED_TEXTURE);
+            shadowAtlasTex = b.read(shadowAtlasTex, RHI_USAGE_SAMPLED_TEXTURE);
+            lightsBuf      = b.read(lightsBuf,      RHI_USAGE_STORAGE_BUFFER);
+            shadowInfoBuf  = b.read(shadowInfoBuf,  RHI_USAGE_STORAGE_BUFFER);
+            lightCounts    = b.read(lightCounts,    RHI_USAGE_STORAGE_BUFFER);
+            lightIndices   = b.read(lightIndices,   RHI_USAGE_STORAGE_BUFFER);
+            hdrColor       = b.write(hdrColor, RHI_USAGE_COLOR_ATTACHMENT);
           },
           [&](RGResources& res, void* cmd) {
             void* lightingSet = lightingSets[backend->getCurrentFrameIndex()];
-            RHIDescriptorWrite writes[4] = {
-              { 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gAlbedo),   gbufferSampler, nullptr, 0, 0 },
-              { 1, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gNormal),   gbufferSampler, nullptr, 0, 0 },
-              { 2, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gDepth),    gbufferSampler, nullptr, 0, 0 },
-              { 3, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(shadowMap), gbufferSampler, nullptr, 0, 0 },
+            RHIDescriptorWrite writes[9] = {
+              { 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gAlbedo),        gbufferSampler, nullptr, 0, 0 },
+              { 1, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gNormal),        gbufferSampler, nullptr, 0, 0 },
+              { 2, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gDepth),         gbufferSampler, nullptr, 0, 0 },
+              { 3, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(shadowMap),      gbufferSampler, nullptr, 0, 0 },
+              { 4, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(shadowAtlasTex), gbufferSampler, nullptr, 0, 0 },
+              { 5, RHI_DESCRIPTOR_STORAGE_BUFFER, nullptr, nullptr, res.get(lightsBuf),     0, lightRegistry.bufferSize() },
+              { 6, RHI_DESCRIPTOR_STORAGE_BUFFER, nullptr, nullptr, res.get(shadowInfoBuf), 0, shadowInfoBuffer.capacity },
+              { 7, RHI_DESCRIPTOR_STORAGE_BUFFER, nullptr, nullptr, res.get(lightCounts),   0, tileCount * sizeof(u32) },
+              { 8, RHI_DESCRIPTOR_STORAGE_BUFFER, nullptr, nullptr, res.get(lightIndices),  0, tileCount * kMaxLightsPerTile * sizeof(u32) },
             };
-            backend->updateDescriptorSet(lightingSet, writes, 4);
+            backend->updateDescriptorSet(lightingSet, writes, 9);
 
             backend->bindPipeline(cmd, lightingPipeline);
             backend->bindDescriptorSet(cmd, lightingPipeline, 0, lightingSet);
 
             LightingPC pc = makeLightingConstants(world);
             pc.lightViewProj = lightViewProj;
+            pc.tileGrid = glm::uvec4(tilesX, kTileSizePx, kMaxLightsPerTile, 0u);
             backend->pushConstants(cmd, lightingPipeline, RHI_SHADER_STAGE_FRAGMENT, 0, sizeof(pc), &pc);
             backend->draw(cmd, 3, 1, 0, 0);
           }
@@ -622,8 +888,9 @@ int main(int argc, char** argv) {
               case 3:  gDepth      = b.read(gDepth,      RHI_USAGE_SAMPLED_TEXTURE); break;
               case 4:  bloomBright = b.read(bloomBright, RHI_USAGE_SAMPLED_TEXTURE); break;
               case 5:  bloomBlur   = b.read(bloomBlur,   RHI_USAGE_SAMPLED_TEXTURE); break;
-              case 6:  shadowMap   = b.read(shadowMap,   RHI_USAGE_SAMPLED_TEXTURE); break;
-              default: hdrFinal    = b.read(hdrFinal,    RHI_USAGE_SAMPLED_TEXTURE); break;
+              case 6:  shadowMap     = b.read(shadowMap,     RHI_USAGE_SAMPLED_TEXTURE); break;
+              case 7:  shadowAtlasTex = b.read(shadowAtlasTex, RHI_USAGE_SAMPLED_TEXTURE); break;
+              default: hdrFinal      = b.read(hdrFinal,      RHI_USAGE_SAMPLED_TEXTURE); break;
             }
             backbuffer = b.write(backbuffer, RHI_USAGE_COLOR_ATTACHMENT);
           },
@@ -636,8 +903,9 @@ int main(int argc, char** argv) {
               case 3:  source = res.get(gDepth);      sampler = gbufferSampler; break;
               case 4:  source = res.get(bloomBright); sampler = hdrSampler;     break;
               case 5:  source = res.get(bloomBlur);   sampler = hdrSampler;     break;
-              case 6:  source = res.get(shadowMap);   sampler = gbufferSampler; break;
-              default: source = res.get(hdrFinal);    sampler = hdrSampler;     break;
+              case 6:  source = res.get(shadowMap);      sampler = gbufferSampler; break;
+              case 7:  source = res.get(shadowAtlasTex); sampler = gbufferSampler; break;
+              default: source = res.get(hdrFinal);       sampler = hdrSampler;     break;
             }
 
             void* presentSet = presentSets[backend->getCurrentFrameIndex()];
@@ -692,6 +960,8 @@ int main(int argc, char** argv) {
         ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%s", loadError.c_str());
       ImGui::Separator();
       drawScenePanel(world, registry, removeRequested);
+      ImGui::Separator();
+      drawLightPanel(lightRegistry, lightRemoveRequested);
       ImGui::End();
 
       renderDebugUI(renderer);
@@ -701,7 +971,7 @@ int main(int argc, char** argv) {
       renderer.endFrame();
 
       // Deferred past endFrame() so the GPU is no longer reading the buffers these touch.
-      if (loadRequested || cubeRequested || !removeRequested.empty()) {
+      if (loadRequested || cubeRequested || !removeRequested.empty() || !lightRemoveRequested.empty()) {
         backend->waitIdle();
 
         for (ModelHandle handle : removeRequested) {
@@ -712,6 +982,9 @@ int main(int argc, char** argv) {
             world.instances.end());
         }
         removeRequested.clear();
+
+        for (LightHandle handle : lightRemoveRequested) lightRegistry.remove(handle);
+        lightRemoveRequested.clear();
 
         if (cubeRequested) {
           const float aspect = world.camera.aspect();
@@ -784,7 +1057,13 @@ int main(int argc, char** argv) {
     backend->destroyPipeline(gbufferPipeline);
     backend->destroyPipeline(shadowPipeline);
 
+    freePerFrameSets(backend, cullSets);
+    backend->destroyPipeline(cullPipeline);
+    backend->destroyDescriptorSetLayout(cullSetLayout);
+
     registry.destroyAll(backend);
+    lightRegistry.destroyAll(backend);
+    destroyGrowableBuffer(backend, shadowInfoBuffer);
 
     shutdownDebugUI();
     }
