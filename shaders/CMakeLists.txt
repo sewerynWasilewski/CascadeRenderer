@@ -16,6 +16,7 @@ set(SHADER_SOURCES
     composite.frag
     basic.vert
     basic.frag
+    test_compute_scale.comp
 )
 
 set(SHADER_COMPILE_OPTIONS --target-env=vulkan1.1 -O)

@@ -50,6 +50,7 @@ public:
   void  destroySampler(void* handle) override;
 
   void* createPipeline(const RHIPipelineDesc& desc) override;
+  void* createComputePipeline(const RHIComputePipelineDesc& desc) override;
   void  destroyPipeline(void* handle) override;
   void  bindPipeline(void* cmdBuf, void* pipelineHandle) override;
   void  bindVertexBuffer(void* cmdBuf, void* bufferHandle, u64 offset) override;
@@ -60,6 +61,7 @@ public:
                      u32 firstIndex, i32 vertexOffset, u32 firstInstance) override;
   void  draw(void* cmdBuf, u32 vertexCount, u32 instanceCount,
              u32 firstVertex, u32 firstInstance) override;
+  void  dispatch(void* cmdBuf, u32 groupsX, u32 groupsY, u32 groupsZ) override;
   void beginFrame() override;
   void endFrame() override;
   void waitIdle() override { vkDeviceWaitIdle(mDevice); }

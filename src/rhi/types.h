@@ -139,6 +139,7 @@ inline RHIResourceKind rhi_kind_of(const RHIResourceDesc& desc) {
 enum RHIShaderStage : u32 {
   RHI_SHADER_STAGE_VERTEX   = 1 << 0,
   RHI_SHADER_STAGE_FRAGMENT = 1 << 1,
+  RHI_SHADER_STAGE_COMPUTE  = 1 << 2,
 };
 
 // Per-channel format of one vertex attribute. Distinct from RHITextureFormat: these are
@@ -179,6 +180,13 @@ struct RHIPipelineDesc {
   RHICullMode                cullMode = RHI_CULL_BACK;
 };
 
+// Describes a single compute pipeline - shader, push constants, and one descriptor set.
+struct RHIComputePipelineDesc {
+  const char* shaderPath;
+  u32         pushConstantSize    = 0;
+  void*       descriptorSetLayout = nullptr;
+};
+
 enum RHIFilterMode : u32 {
   RHI_FILTER_NEAREST = 0,
   RHI_FILTER_LINEAR  = 1,
@@ -201,6 +209,7 @@ struct RHISamplerDesc {
 enum RHIDescriptorType : u32 {
   RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER = 0,
   RHI_DESCRIPTOR_UNIFORM_BUFFER         = 1,
+  RHI_DESCRIPTOR_STORAGE_BUFFER         = 2,
 };
 
 struct RHIDescriptorBinding {

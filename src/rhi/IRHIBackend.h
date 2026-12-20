@@ -47,6 +47,9 @@ struct IRHIBackend {
 
   // Pipeline and draw-call recording - void*/enum based, no concrete graphics API leaks upward.
   virtual void* createPipeline(const RHIPipelineDesc& desc) = 0;
+  // destroyPipeline/bindPipeline/pushConstants are shared with compute pipelines below -
+  // the backend tracks each pipeline handle's bind point internally.
+  virtual void* createComputePipeline(const RHIComputePipelineDesc& desc) = 0;
   virtual void  destroyPipeline(void* handle) = 0;
   virtual void  bindPipeline(void* cmdBuf, void* pipelineHandle) = 0;
   virtual void  bindVertexBuffer(void* cmdBuf, void* bufferHandle, u64 offset) = 0;
@@ -57,6 +60,7 @@ struct IRHIBackend {
                              u32 firstIndex, i32 vertexOffset, u32 firstInstance) = 0;
   virtual void  draw(void* cmdBuf, u32 vertexCount, u32 instanceCount,
                       u32 firstVertex, u32 firstInstance) = 0;
+  virtual void  dispatch(void* cmdBuf, u32 groupsX, u32 groupsY, u32 groupsZ) = 0;
 
   virtual void  createSwapChain(void* nativeSurface, u32 framebufferWidth, u32 framebufferHeight) = 0;
   virtual void  beginFrame() = 0;

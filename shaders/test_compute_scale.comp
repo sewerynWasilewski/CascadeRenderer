@@ -1,0 +1,19 @@
+#version 450
+
+// Smoke-tests the compute pipeline path (storage buffer + compute-stage push constant +
+// dispatch) - see tests/test_vulkan_backend.cpp. Not used by the sandbox.
+
+layout(local_size_x = 16) in;
+
+layout(std430, binding = 0) buffer Data {
+  float values[];
+};
+
+layout(push_constant) uniform PushConstants {
+  float multiplier;
+} pc;
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  values[idx] = values[idx] * pc.multiplier;
+}

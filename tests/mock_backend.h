@@ -20,6 +20,7 @@ struct MockBackend : IRHIBackend {
   void           pushDebugLabel(void*, const char*)                override {}
   void           popDebugLabel(void*)                              override {}
   void*          createPipeline(const RHIPipelineDesc&)            override { return reinterpret_cast<void*>(0xDEAD); }
+  void*          createComputePipeline(const RHIComputePipelineDesc&) override { return reinterpret_cast<void*>(0xDEAD); }
   void           destroyPipeline(void*)                            override {}
   void           bindPipeline(void*, void*)                        override {}
   void           bindVertexBuffer(void*, void*, u64)                override {}
@@ -27,6 +28,7 @@ struct MockBackend : IRHIBackend {
   void           pushConstants(void*, void*, u32, u32, u32, const void*) override {}
   void           drawIndexed(void*, u32, u32, u32, i32, u32)        override {}
   void           draw(void*, u32, u32, u32, u32)                    override {}
+  void           dispatch(void*, u32, u32, u32)                     override {}
   void*          createSampler(const RHISamplerDesc&)              override { return reinterpret_cast<void*>(0xDEAD); }
   void           destroySampler(void*)                             override {}
   void           createSwapChain(void*, u32, u32)                   override {}

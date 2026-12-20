@@ -71,10 +71,13 @@ VkImageLayout toVkImageLayout(RHIUsage usage) {
 }
 
 // Owns a VkPipeline + its VkPipelineLayout as one opaque handle, so callers never need
-// to track the layout separately just to call pushConstants().
+// to track the layout separately just to call pushConstants(). bindPoint records whether
+// this is a graphics or compute pipeline, so bindPipeline()/bindDescriptorSet() don't need
+// a separate entry point per pipeline kind.
 struct VkRHIPipeline {
-  VkPipeline       pipeline = VK_NULL_HANDLE;
-  VkPipelineLayout layout   = VK_NULL_HANDLE;
+  VkPipeline          pipeline  = VK_NULL_HANDLE;
+  VkPipelineLayout    layout    = VK_NULL_HANDLE;
+  VkPipelineBindPoint bindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
 };
 
 VkFilter toVkFilter(RHIFilterMode mode) {
@@ -106,6 +109,8 @@ VkDescriptorType toVkDescriptorType(RHIDescriptorType type) {
   switch (type) {
     case RHI_DESCRIPTOR_UNIFORM_BUFFER:
       return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    case RHI_DESCRIPTOR_STORAGE_BUFFER:
+      return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     case RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER:
     default:
       return VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -116,6 +121,7 @@ VkShaderStageFlags toVkShaderStages(u32 stages) {
   VkShaderStageFlags flags = 0;
   if ((stages & RHI_SHADER_STAGE_VERTEX) != 0) flags |= VK_SHADER_STAGE_VERTEX_BIT;
   if ((stages & RHI_SHADER_STAGE_FRAGMENT) != 0) flags |= VK_SHADER_STAGE_FRAGMENT_BIT;
+  if ((stages & RHI_SHADER_STAGE_COMPUTE) != 0) flags |= VK_SHADER_STAGE_COMPUTE_BIT;
 
   if (flags == 0) throw std::runtime_error("Error parsing RHIShaderStage to VkShaderStages");
 
@@ -815,9 +821,9 @@ void* VkRHIBackend::createBuffer(const RHIBufferDesc& desc) {
   if ((desc.usage & RHI_USAGE_VERTEX_BUFFER) != 0)  usageFlags |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
   if ((desc.usage & RHI_USAGE_INDEX_BUFFER) != 0)   usageFlags |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
   if ((desc.usage & RHI_USAGE_UNIFORM_BUFFER) != 0) usageFlags |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+  if ((desc.usage & RHI_USAGE_STORAGE_BUFFER) != 0) usageFlags |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
   if ((desc.usage & RHI_USAGE_TRANSFER_SRC) != 0)   usageFlags |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
   if ((desc.usage & RHI_USAGE_TRANSFER_DST) != 0)   usageFlags |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-  if ((desc.usage & RHI_USAGE_STORAGE_BUFFER) != 0) usageFlags |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 
   if (usageFlags == 0) {
     usageFlags = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | 
@@ -933,9 +939,10 @@ void VkRHIBackend::emitBarrier(const RHIBarrierInfo& info, void* cmdBuf) {
     VkPipelineStageFlags2 flags = 0;
     if ((usage & (RHI_USAGE_VERTEX_BUFFER | RHI_USAGE_INDEX_BUFFER)) != 0) flags |= VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
     if ((usage & RHI_USAGE_UNIFORM_BUFFER) != 0) flags |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    if ((usage & RHI_USAGE_STORAGE_BUFFER) != 0) flags |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     if ((usage & RHI_USAGE_COLOR_ATTACHMENT) != 0) flags |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
     if ((usage & RHI_USAGE_DEPTH_ATTACHMENT) != 0) flags |= VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-    if ((usage & (RHI_USAGE_SAMPLED_TEXTURE | RHI_USAGE_STORAGE_TEXTURE)) != 0) flags |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    if ((usage & (RHI_USAGE_SAMPLED_TEXTURE | RHI_USAGE_STORAGE_TEXTURE)) != 0) flags |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     if ((usage & (RHI_USAGE_TRANSFER_SRC | RHI_USAGE_TRANSFER_DST)) != 0) flags |= VK_PIPELINE_STAGE_2_TRANSFER_BIT;
     if ((usage & RHI_USAGE_PRESENT_SRC) != 0) flags |= VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
     return flags != 0 ? flags : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -946,6 +953,7 @@ void VkRHIBackend::emitBarrier(const RHIBarrierInfo& info, void* cmdBuf) {
     if ((usage & RHI_USAGE_VERTEX_BUFFER) != 0) flags |= VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT;
     if ((usage & RHI_USAGE_INDEX_BUFFER) != 0) flags |= VK_ACCESS_2_INDEX_READ_BIT;
     if ((usage & RHI_USAGE_UNIFORM_BUFFER) != 0) flags |= VK_ACCESS_2_UNIFORM_READ_BIT;
+    if ((usage & RHI_USAGE_STORAGE_BUFFER) != 0) flags |= VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
     if ((usage & RHI_USAGE_COLOR_ATTACHMENT) != 0) flags |= VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
     if ((usage & RHI_USAGE_DEPTH_ATTACHMENT) != 0) flags |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
     if ((usage & RHI_USAGE_SAMPLED_TEXTURE) != 0) flags |= VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
@@ -1274,6 +1282,58 @@ void* VkRHIBackend::createPipeline(const RHIPipelineDesc& desc) {
   return new VkRHIPipeline{ pipeline, layout };
 }
 
+void* VkRHIBackend::createComputePipeline(const RHIComputePipelineDesc& desc) {
+  const std::vector<char> code = readSpirvFile(desc.shaderPath);
+  VkShaderModule module = createShaderModule(mDevice, code);
+
+  VkPipelineShaderStageCreateInfo stage{};
+  stage.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  stage.stage  = VK_SHADER_STAGE_COMPUTE_BIT;
+  stage.module = module;
+  stage.pName  = "main";
+
+  VkPushConstantRange pushConstantRange{};
+  pushConstantRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+  pushConstantRange.offset     = 0;
+  pushConstantRange.size       = desc.pushConstantSize;
+
+  VkPipelineLayoutCreateInfo layoutInfo{};
+  layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+  if (desc.pushConstantSize > 0) {
+    layoutInfo.pushConstantRangeCount = 1;
+    layoutInfo.pPushConstantRanges    = &pushConstantRange;
+  }
+
+  VkDescriptorSetLayout vkSetLayout = static_cast<VkDescriptorSetLayout>(desc.descriptorSetLayout);
+  if (vkSetLayout != VK_NULL_HANDLE) {
+    layoutInfo.setLayoutCount = 1;
+    layoutInfo.pSetLayouts    = &vkSetLayout;
+  }
+
+  VkPipelineLayout layout = VK_NULL_HANDLE;
+  if (vkCreatePipelineLayout(mDevice, &layoutInfo, nullptr, &layout) != VK_SUCCESS) {
+    vkDestroyShaderModule(mDevice, module, nullptr);
+    throw std::runtime_error("Failed to create compute pipeline layout.");
+  }
+
+  VkComputePipelineCreateInfo pipelineInfo{};
+  pipelineInfo.sType  = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+  pipelineInfo.stage  = stage;
+  pipelineInfo.layout = layout;
+
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  const VkResult result = vkCreateComputePipelines(mDevice, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline);
+
+  vkDestroyShaderModule(mDevice, module, nullptr);
+
+  if (result != VK_SUCCESS) {
+    vkDestroyPipelineLayout(mDevice, layout, nullptr);
+    throw std::runtime_error("Failed to create compute pipeline.");
+  }
+
+  return new VkRHIPipeline{ pipeline, layout, VK_PIPELINE_BIND_POINT_COMPUTE };
+}
+
 void VkRHIBackend::destroyPipeline(void* handle) {
   if (handle == nullptr) return;
   auto* p = static_cast<VkRHIPipeline*>(handle);
@@ -1285,7 +1345,7 @@ void VkRHIBackend::destroyPipeline(void* handle) {
 void VkRHIBackend::bindPipeline(void* cmdBuf, void* pipelineHandle) {
   VkCommandBuffer commandBuffer = static_cast<VkCommandBuffer>(cmdBuf);
   auto* p = static_cast<VkRHIPipeline*>(pipelineHandle);
-  vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipeline);
+  vkCmdBindPipeline(commandBuffer, p->bindPoint, p->pipeline);
 }
 
 void VkRHIBackend::bindVertexBuffer(void* cmdBuf, void* bufferHandle, u64 offset) {
@@ -1319,6 +1379,11 @@ void VkRHIBackend::draw(void* cmdBuf, u32 vertexCount, u32 instanceCount,
                          u32 firstVertex, u32 firstInstance) {
   VkCommandBuffer commandBuffer = static_cast<VkCommandBuffer>(cmdBuf);
   vkCmdDraw(commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
+}
+
+void VkRHIBackend::dispatch(void* cmdBuf, u32 groupsX, u32 groupsY, u32 groupsZ) {
+  VkCommandBuffer commandBuffer = static_cast<VkCommandBuffer>(cmdBuf);
+  vkCmdDispatch(commandBuffer, groupsX, groupsY, groupsZ);
 }
 
 void* VkRHIBackend::createSampler(const RHISamplerDesc& desc) {
@@ -1404,15 +1469,16 @@ void* VkRHIBackend::allocateDescriptorSet(void* layoutHandle) {
   if (layoutHandle == nullptr) return nullptr;
 
   if (m_DescriptorPool == VK_NULL_HANDLE) {
-    VkDescriptorPoolSize poolSizes[2]{};
+    VkDescriptorPoolSize poolSizes[3]{};
     poolSizes[0] = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 512 };
     poolSizes[1] = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 128 };
+    poolSizes[2] = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 128 };
 
     VkDescriptorPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     poolInfo.maxSets = 256;
-    poolInfo.poolSizeCount = 2;
+    poolInfo.poolSizeCount = 3;
     poolInfo.pPoolSizes = poolSizes;
 
     if (vkCreateDescriptorPool(mDevice, &poolInfo, nullptr, &m_DescriptorPool) != VK_SUCCESS) {
@@ -1481,7 +1547,8 @@ void VkRHIBackend::updateDescriptorSet(void* setHandle, const RHIDescriptorWrite
       break;
     }
     
-    case RHI_DESCRIPTOR_UNIFORM_BUFFER: {
+    case RHI_DESCRIPTOR_UNIFORM_BUFFER:
+    case RHI_DESCRIPTOR_STORAGE_BUFFER: {
       VkBuffer buffer = static_cast<VkBuffer>(w.bufferHandle);
       if (buffer == VK_NULL_HANDLE)
         {throw std::runtime_error("updateDescriptorSet: binding " + std::to_string(w.binding) + " needs a buffer handle.");}
@@ -1511,7 +1578,7 @@ void VkRHIBackend::bindDescriptorSet(void* cmdBuf, void* pipelineHandle, u32 set
   auto* p = static_cast<VkRHIPipeline*>(pipelineHandle);
   VkDescriptorSet set = static_cast<VkDescriptorSet>(setHandle);
 
-  vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, setIndex, 1, &set, 0, nullptr);
+  vkCmdBindDescriptorSets(commandBuffer, p->bindPoint, p->layout, setIndex, 1, &set, 0, nullptr);
 }
 
 void* VkRHIBackend::createTimestampQueryPool(u32 queryCount) {
