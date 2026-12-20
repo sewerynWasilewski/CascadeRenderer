@@ -15,7 +15,7 @@ struct MockBackend : IRHIBackend {
   void           unmap(RHIMemoryBlock)                             override {}
   void           bindMemory(void*, RHIResourceKind, RHIMemoryBlock, u64) override {}
   void           emitBarrier(const RHIBarrierInfo&, void*)         override {}
-  void           beginPass(void*, RHIPassType, void* const*, u32, void*) override {}
+  void           beginPass(void*, RHIPassType, void* const*, u32, void*, const RHIRect* = nullptr) override {}
   void           endPass(void*)                                    override {}
   void           pushDebugLabel(void*, const char*)                override {}
   void           popDebugLabel(void*)                              override {}

@@ -1008,7 +1008,7 @@ void VkRHIBackend::emitBarrier(const RHIBarrierInfo& info, void* cmdBuf) {
   }
 }
 
-void VkRHIBackend::beginPass(void* cmdBuf, RHIPassType type, void* const* colorAttachments, u32 colorAttachmentCount, void* depthAttachment) {
+void VkRHIBackend::beginPass(void* cmdBuf, RHIPassType type, void* const* colorAttachments, u32 colorAttachmentCount, void* depthAttachment, const RHIRect* renderArea) {
   VkCommandBuffer commandBuffer = static_cast<VkCommandBuffer>(cmdBuf);
   assert(commandBuffer != VK_NULL_HANDLE && "beginPass: caller must pass the command buffer it is recording into");
 
@@ -1065,10 +1065,15 @@ void VkRHIBackend::beginPass(void* cmdBuf, RHIPassType type, void* const* colorA
 
   if (colorAttachmentCount == 0 && !hasDepthAttachment) return;
 
+  VkRect2D area{ {0, 0}, extent };
+  if (renderArea != nullptr) {
+    area.offset = { static_cast<i32>(renderArea->x), static_cast<i32>(renderArea->y) };
+    area.extent = { renderArea->width, renderArea->height };
+  }
+
   VkRenderingInfo renderingInfo{};
   renderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-  renderingInfo.renderArea.offset = { 0, 0 };
-  renderingInfo.renderArea.extent = extent;
+  renderingInfo.renderArea = area;
   renderingInfo.layerCount = 1;
   renderingInfo.colorAttachmentCount = colorAttachmentCount;
   renderingInfo.pColorAttachments = colorAttachmentCount > 0 ? vkAttachments : nullptr;
@@ -1078,18 +1083,15 @@ void VkRHIBackend::beginPass(void* cmdBuf, RHIPassType type, void* const* colorA
   m_InRendering = true;
 
   VkViewport viewport{};
-  viewport.x = 0.0f;
-  viewport.y = 0.0f;
-  viewport.width = static_cast<float>(extent.width);
-  viewport.height = static_cast<float>(extent.height);
+  viewport.x = static_cast<float>(area.offset.x);
+  viewport.y = static_cast<float>(area.offset.y);
+  viewport.width = static_cast<float>(area.extent.width);
+  viewport.height = static_cast<float>(area.extent.height);
   viewport.minDepth = 0.0f;
   viewport.maxDepth = 1.0f;
   vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
 
-  VkRect2D scissor{};
-  scissor.offset = { 0, 0 };
-  scissor.extent = extent;
-  vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
+  vkCmdSetScissor(commandBuffer, 0, 1, &area);
 }
 
 void VkRHIBackend::endPass(void* cmdBuf) {

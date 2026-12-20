@@ -12,6 +12,14 @@ struct RHIMemoryBlock {
   void* handle = nullptr;
 };
 
+// Pixel-space sub-rectangle.
+struct RHIRect {
+  u32 x      = 0;
+  u32 y      = 0;
+  u32 width  = 0;
+  u32 height = 0;
+};
+
 // Backend-agnostic memory type. Maps to Vulkan memoryTypeIndex / D3D12 heap type / Metal storage mode.
 // Declared per-resource at create() / import() time. plan() groups transient resources by type.
 constexpr u32 MAX_RHI_MEMORY_TYPE_INDEX = 2;

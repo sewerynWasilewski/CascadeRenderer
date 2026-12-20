@@ -34,7 +34,8 @@ struct IRHIBackend {
   virtual void emitBarrier(const RHIBarrierInfo& info, void* cmdBuf) = 0;
 
   // Pass framing - called by execute() around each pass executor. See issue #12.
-  virtual void beginPass(void* cmdBuf, RHIPassType type, void* const* colorAttachments, u32 colorAttachmentCount, void* depthAttachment) = 0;
+  // renderArea restricts to a sub-rect of the attachments; nullptr = whole attachment.
+  virtual void beginPass(void* cmdBuf, RHIPassType type, void* const* colorAttachments, u32 colorAttachmentCount, void* depthAttachment, const RHIRect* renderArea = nullptr) = 0;
   virtual void endPass(void* cmdBuf) = 0;
 
   // GPU debugger labels (Xcode GPU Frame Capture, RenderDoc, etc.) - no-ops if the backend
