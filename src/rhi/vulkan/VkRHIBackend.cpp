@@ -817,6 +817,7 @@ void* VkRHIBackend::createBuffer(const RHIBufferDesc& desc) {
   if ((desc.usage & RHI_USAGE_UNIFORM_BUFFER) != 0) usageFlags |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
   if ((desc.usage & RHI_USAGE_TRANSFER_SRC) != 0)   usageFlags |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
   if ((desc.usage & RHI_USAGE_TRANSFER_DST) != 0)   usageFlags |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  if ((desc.usage & RHI_USAGE_STORAGE_BUFFER) != 0) usageFlags |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 
   if (usageFlags == 0) {
     usageFlags = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | 
