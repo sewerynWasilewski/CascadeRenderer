@@ -19,14 +19,22 @@ public:
   const std::vector<Light>& lights() const { return mLights; }
   std::vector<Light>&       lights()       { return mLights; }
 
-  void* buffer() const { return mBuffer; }
-  u32   bufferSize() const { return mBufferSize; }
+  void* buffer() const { return mSlots.empty() ? nullptr : mSlots[mCurrentSlot].buffer; }
+  u32   bufferSize() const { return mSlots.empty() ? 0 : mSlots[mCurrentSlot].size; }
   u32   count() const { return static_cast<u32>(mLights.size()); }
 
 private:
+  // One slot per frame-in-flight: a single shared buffer written directly from the CPU every
+  // frame would race with the GPU, which may still be reading last frame's contents while this
+  // frame's upload() overwrites it (frames are pipelined) - see upload()'s comment.
+  struct Slot {
+    void*          buffer = nullptr;
+    u32            size   = 0;
+    RHIMemoryBlock block  = {.id = 0, .size = 0, .handle = nullptr};
+  };
+
   std::vector<Light> mLights;
   u32                mNextId = 1;
-  void*              mBuffer = nullptr;
-  u32                mBufferSize = 0;
-  RHIMemoryBlock     mMemoryBlock = {.id = 0, .size = 0, .handle = nullptr}; 
+  std::vector<Slot>  mSlots;
+  u32                mCurrentSlot = 0;
 };

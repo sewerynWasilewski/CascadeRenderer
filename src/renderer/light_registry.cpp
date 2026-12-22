@@ -49,29 +49,45 @@ void LightRegistry::upload(IRHIBackend* backend){
   // never null - RenderGraph import and descriptor bindings always need a valid buffer.
   const u32 requiredSize = static_cast<u32>(std::max<size_t>(lightData.size(), 1) * sizeof(GPULightData));
 
-  if(requiredSize > mBufferSize){
-    backend->destroyBuffer(mBuffer);
-    mBuffer = backend->createBuffer(RHIBufferDesc{.size = requiredSize, .usage = RHI_USAGE_STORAGE_BUFFER});
-    mBufferSize = requiredSize;
-    const RHIMemoryRequirements req = backend->getMemoryRequirements(mBuffer, RHI_RESOURCE_BUFFER);
-    mMemoryBlock = backend->allocatePool(req.size, RHI_MEMORY_CPU_TO_GPU);
-    backend->bindMemory(mBuffer, RHI_RESOURCE_BUFFER, mMemoryBlock, 0);
+  // Frames are pipelined (CPU can be recording frame N+1 while the GPU is still reading frame
+  // N's data), so this buffer must have one copy per frame-in-flight: writing into a single
+  // shared buffer every frame would race with whichever frame the GPU hasn't finished with yet,
+  // worse the more the light data changes between frames. beginFrame() already fences-waits for
+  // the frame that last used slot `getCurrentFrameIndex()`, so once that index is current it's
+  // safe to grow/overwrite this slot without any extra wait.
+  if (mSlots.empty()) mSlots.resize(backend->getMaxFramesInFlight());
+  mCurrentSlot = backend->getCurrentFrameIndex();
+  Slot& slot = mSlots[mCurrentSlot];
+
+  if (requiredSize > slot.size) {
+    // Double instead of growing to exactly requiredSize - growing by exactly one light's worth
+    // of data every single time a light is added would regrow on every add instead of amortizing.
+    const u32 newSize = std::max(requiredSize, slot.size * 2);
+
+    if (slot.buffer) backend->destroyBuffer(slot.buffer);
+    if (slot.size > 0) backend->freePool(slot.block);
+    slot.buffer = backend->createBuffer(RHIBufferDesc{.size = newSize, .usage = RHI_USAGE_STORAGE_BUFFER});
+    slot.size   = newSize;
+    const RHIMemoryRequirements req = backend->getMemoryRequirements(slot.buffer, RHI_RESOURCE_BUFFER);
+    slot.block = backend->allocatePool(req.size, RHI_MEMORY_CPU_TO_GPU);
+    backend->bindMemory(slot.buffer, RHI_RESOURCE_BUFFER, slot.block, 0);
   }
 
   if (!lightData.empty()) {
-    void* mapped = backend->map(mMemoryBlock);
+    void* mapped = backend->map(slot.block);
     std::memcpy(mapped, lightData.data(), lightData.size() * sizeof(GPULightData));
-    backend->unmap(mMemoryBlock);
+    backend->unmap(slot.block);
   }
 }
 
-void LightRegistry::destroyAll(IRHIBackend* backend){ 
-  backend->destroyBuffer(mBuffer);
-  backend->freePool(mMemoryBlock);
+void LightRegistry::destroyAll(IRHIBackend* backend){
+  for (Slot& slot : mSlots) {
+    if (slot.buffer) backend->destroyBuffer(slot.buffer);
+    if (slot.size > 0) backend->freePool(slot.block);
+  }
   mLights.clear();
-  mBuffer = nullptr;
-  mBufferSize = 0;
-  mMemoryBlock = {.id = 0, .size = 0, .handle = nullptr}; 
+  mSlots.clear();
+  mCurrentSlot = 0;
 }
 
 const Light* LightRegistry::find(LightHandle handle) const { 
