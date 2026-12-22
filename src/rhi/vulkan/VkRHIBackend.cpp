@@ -229,9 +229,8 @@ VkRHIBackend::VkRHIBackend() {
 
   for (u32 i = 0; i < kMaxFramesInFlight; i++) {
     m_Frames[i].commandBuffer = commandBuffers[i];
-    if (vkCreateSemaphore(mDevice, &semaphoreInfo, nullptr, &m_Frames[i].imageAvailableSemaphore) != VK_SUCCESS ||
-        vkCreateSemaphore(mDevice, &semaphoreInfo, nullptr, &m_Frames[i].renderFinishedSemaphore) != VK_SUCCESS) {
-      throw std::runtime_error("Failed to create frame-in-flight semaphores.");
+    if (vkCreateSemaphore(mDevice, &semaphoreInfo, nullptr, &m_Frames[i].imageAvailableSemaphore) != VK_SUCCESS) {
+      throw std::runtime_error("Failed to create frame-in-flight semaphore.");
     }
     if (vkCreateFence(mDevice, &fenceInfo, nullptr, &m_Frames[i].inFlightFence) != VK_SUCCESS) {
       throw std::runtime_error("Failed to create frame-in-flight fence.");
@@ -265,10 +264,6 @@ VkRHIBackend::~VkRHIBackend() {
         vkDestroySemaphore(mDevice, frame.imageAvailableSemaphore, nullptr);
         frame.imageAvailableSemaphore = VK_NULL_HANDLE;
       }
-      if (frame.renderFinishedSemaphore != VK_NULL_HANDLE) {
-        vkDestroySemaphore(mDevice, frame.renderFinishedSemaphore, nullptr);
-        frame.renderFinishedSemaphore = VK_NULL_HANDLE;
-      }
       if (frame.inFlightFence != VK_NULL_HANDLE) {
         vkDestroyFence(mDevice, frame.inFlightFence, nullptr);
         frame.inFlightFence = VK_NULL_HANDLE;
@@ -279,6 +274,11 @@ VkRHIBackend::~VkRHIBackend() {
       vkDestroyImageView(mDevice, imageView, nullptr);
     }
     m_SwapchainImageViews.clear();
+
+    for (VkSemaphore semaphore : m_RenderFinishedSemaphores) {
+      vkDestroySemaphore(mDevice, semaphore, nullptr);
+    }
+    m_RenderFinishedSemaphores.clear();
 
     if (m_CommandPool != VK_NULL_HANDLE) {
       vkDestroyCommandPool(mDevice, m_CommandPool, nullptr);
@@ -655,6 +655,20 @@ void VkRHIBackend::createSwapChain(void* nativeSurface, u32 framebufferWidth, u3
   m_SwapchainImageFormat = surfaceFormat.format;
   m_SwapchainExtent = extent;
   mNativeHandles.swapchainColorFormat = surfaceFormat.format;
+
+  // One render-finished semaphore per swapchain image (not per frame-in-flight): vkAcquireNextImageKHR
+  // can return image indices out of lockstep with the frame-in-flight cycle, so a semaphore indexed by
+  // frame-in-flight can be re-signaled for a present before its prior present of a different image index
+  // has been consumed - this is indexed by m_CurrentImageIndex instead, so each swapchain image always
+  // reuses its own semaphore.
+  VkSemaphoreCreateInfo renderFinishedInfo{};
+  renderFinishedInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+  m_RenderFinishedSemaphores.resize(imageCount);
+  for (size_t i = 0; i < imageCount; i++) {
+    if (vkCreateSemaphore(mDevice, &renderFinishedInfo, nullptr, &m_RenderFinishedSemaphores[i]) != VK_SUCCESS) {
+      throw std::runtime_error("Failed to create render-finished semaphore.");
+    }
+  }
 }
 
 void VkRHIBackend::beginFrame() {
@@ -737,7 +751,7 @@ void VkRHIBackend::endFrame() {
   submitInfo.commandBufferCount = 1;
   submitInfo.pCommandBuffers = &commandBuffer;
 
-  VkSemaphore signalSemaphores[] = { frame.renderFinishedSemaphore };
+  VkSemaphore signalSemaphores[] = { m_RenderFinishedSemaphores[m_CurrentImageIndex] };
   submitInfo.signalSemaphoreCount = 1;
   submitInfo.pSignalSemaphores = signalSemaphores;
 
