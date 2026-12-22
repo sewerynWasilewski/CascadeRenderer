@@ -16,6 +16,7 @@ jobs:
             cmake \
             ninja-build \
             libvulkan-dev \
+            glslc \
             vulkan-validationlayers \
             mesa-vulkan-drivers \
             libxkbcommon-dev \
