@@ -5,6 +5,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
+#include <cmath>
 
 namespace {
 glm::mat4 computePerspectiveShadowViewProj(const glm::vec3& eye, const glm::vec3& forward,
@@ -41,6 +42,7 @@ LightingPC makeLightingConstants(const World& world) {
   pc.lightDirToLight     = glm::vec4(world.sun.directionToLight(), 0.0f);
   pc.lightColorIntensity = glm::vec4(world.sun.color, world.sun.intensity);
   pc.cameraPosition      = glm::vec4(world.camera.position(), 1.0f);
+  pc.cameraForward       = glm::vec4(world.camera.forward(), 0.0f);
   pc.ambient             = glm::vec4(world.ambient, 0.0f);
   return pc;
 }
@@ -110,4 +112,57 @@ std::array<glm::mat4, 6> computePointLightViewProj(const Light& light) {
   for (int face = 0; face < 6; ++face)
     result[face] = computePerspectiveShadowViewProj(light.position, kFaceDirections[face], fovY, farPlane * 0.01f, farPlane);
   return result;
+}
+
+std::array<float, kNumCascades + 1> computeCascadeSplits(float nearPlane, float farPlane, float lambda) {
+  std::array<float, kNumCascades + 1> splits;
+  splits[0] = nearPlane;
+  for (u32 i = 1; i <= kNumCascades; ++i) {
+    const float p             = static_cast<float>(i) / static_cast<float>(kNumCascades);
+    const float logSplit      = nearPlane * std::pow(farPlane / nearPlane, p);
+    const float uniformSplit  = nearPlane + (farPlane - nearPlane) * p;
+    splits[i] = lambda * logSplit + (1.0f - lambda) * uniformSplit;
+  }
+  return splits;
+}
+
+SceneBounds computeCascadeBounds(const PerspectiveCamera& camera, float splitNear, float splitFar,
+                                  const DirectionalLight& light, u32 shadowMapSizePx) {
+  glm::mat4 proj = glm::perspective(glm::radians(camera.fovY()), camera.aspect(), splitNear, splitFar);
+  proj[1][1] *= -1.0f;
+  const glm::mat4 invViewProj = glm::inverse(proj * camera.view());
+
+  glm::vec3 corners[8];
+  int idx = 0;
+  for (int x = -1; x <= 1; x += 2) {
+    for (int y = -1; y <= 1; y += 2) {
+      for (int z = 0; z <= 1; ++z) { // GLM_FORCE_DEPTH_ZERO_TO_ONE: near=0, far=1
+        const glm::vec4 corner = invViewProj * glm::vec4(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z), 1.0f);
+        corners[idx++] = glm::vec3(corner) / corner.w;
+      }
+    }
+  }
+
+  glm::vec3 center(0.0f);
+  for (const glm::vec3& c : corners) center += c;
+  center /= 8.0f;
+
+  float radius = 0.0f;
+  for (const glm::vec3& c : corners) radius = std::max(radius, glm::length(c - center));
+  radius = std::max(radius, 1e-3f);
+
+  // Snap the center to the shadow map's own texel grid in light space - otherwise the center
+  // drifts by sub-texel amounts every frame as the camera moves/rotates, which shows up as the
+  // whole cascade's shadow visibly swimming/jittering even though the radius itself is stable.
+  const glm::vec3 lightDir  = glm::normalize(light.direction);
+  const glm::vec3 lightUp   = std::abs(lightDir.y) < 0.99f ? glm::vec3(0.0f, 1.0f, 0.0f) : glm::vec3(0.0f, 0.0f, 1.0f);
+  const glm::mat4 lightView = glm::lookAt(glm::vec3(0.0f), lightDir, lightUp);
+
+  glm::vec3 lightSpaceCenter = glm::vec3(lightView * glm::vec4(center, 1.0f));
+  const float texelSize      = (2.0f * radius) / static_cast<float>(shadowMapSizePx);
+  lightSpaceCenter.x = std::floor(lightSpaceCenter.x / texelSize) * texelSize;
+  lightSpaceCenter.y = std::floor(lightSpaceCenter.y / texelSize) * texelSize;
+  center = glm::vec3(glm::inverse(lightView) * glm::vec4(lightSpaceCenter, 1.0f));
+
+  return SceneBounds{ center, radius };
 }
