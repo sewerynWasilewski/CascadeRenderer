@@ -1,27 +1,51 @@
 #pragma once
 #include <memory>
+#include <vector>
 
 #include "rg/RenderGraph.h"
 #include "scene.h"
+#include "texture_atlas.h"
 
 enum class RHIBackendType {
   Vulkan,
 };
 
+// Configuration for the renderer's GPU resources. Fields that change shader/descriptor shapes
+// (tileSizePx, maxLightsPerTile) are fixed for the renderer's lifetime; the rest are initial
+// values for settings that can later be changed through explicit setters.
+struct RendererDesc {
+  u32   tileSizePx       = 16;
+  u32   maxLightsPerTile = 64; // must not exceed MAX_LIGHTS_PER_TILE (64) in cull_lights.comp
+
+  u32   shadowAtlasGridSize  = 8;
+  u32   shadowAtlasTileSize  = 512;
+  u32   cascadeAtlasTileSize = 4096;
+  float cascadeSplitLambda   = 0.5f;
+  float exposure             = 1.0f;
+  i32   debugViewMode        = 0;
+};
+
 class Renderer {
 public:
   Renderer() = default;
-  ~Renderer() = default;
+  ~Renderer();
   Renderer(const Renderer&) = delete;
   Renderer& operator=(const Renderer&) = delete;
 
-  void init(RHIBackendType type);
+  // Creates and owns the backend. Convenience overload for applications that let the
+  // renderer create the RHI backend.
+  void init(RHIBackendType type, const RendererDesc& desc = {});
+  // Uses an externally owned backend; the caller must keep it alive for Renderer's lifetime.
+  // Primarily useful for embedding and tests.
+  void init(IRHIBackend* backend, const RendererDesc& desc = {});
+
   void createSwapChain(void* nativeSurface, u32 framebufferWidth, u32 framebufferHeight);
 
   void beginFrame();
   void endFrame();
 
   RenderGraph& graph() { return mGraph; }
+  const RenderGraph& graph() const { return mGraph; }
 
   void setBackbuffer(void* gpuHandle, u32 width, u32 height);
   // Describes one frame: GBuffer -> Lighting -> Present.
@@ -30,7 +54,7 @@ public:
   u32 width() const { return mWidth; }
   u32 height() const { return mHeight; }
 
-  IRHIBackend* backend() const { return mBackend.get(); }
+  IRHIBackend* backend() const { return mBackend; }
 
   const void* getNativeHandles()          const { return mBackend->getNativeHandles(); }
   void*       getCurrentCommandBuffer()   const { return mBackend->getCurrentCommandBuffer(); }
@@ -38,8 +62,44 @@ public:
   void        getSwapchainExtent(u32& width, u32& height) const { mBackend->getSwapchainExtent(width, height); }
 
 private:
-  std::unique_ptr<IRHIBackend> mBackend;
-  RenderGraph mGraph;
+  void createResources();
+  void shutdown();
+
+  std::unique_ptr<IRHIBackend> mOwnedBackend;
+  IRHIBackend*  mBackend = nullptr;
+  RendererDesc  mDesc{};
+  RenderGraph   mGraph;
+
+  // Owned once at init and released in shutdown.
+  void* mGbufferPipeline       = nullptr;
+  void* mShadowPipeline        = nullptr;
+  void* mCullPipeline          = nullptr;
+  void* mLightingPipeline      = nullptr;
+  void* mPresentPipeline       = nullptr;
+  void* mBloomExtractPipeline  = nullptr;
+  void* mBloomBlurPipeline     = nullptr;
+  void* mCompositePipeline     = nullptr;
+
+  void* mCullSetLayout         = nullptr;
+  void* mLightingSetLayout     = nullptr;
+  void* mPresentSetLayout      = nullptr;
+  void* mBloomExtractSetLayout = nullptr;
+  void* mBloomBlurSetLayout    = nullptr;
+  void* mCompositeSetLayout    = nullptr;
+
+  void* mGbufferSampler = nullptr;
+  void* mShadowSampler  = nullptr;
+  void* mHdrSampler     = nullptr;
+
+  std::vector<void*> mCullSets;
+  std::vector<void*> mLightingSets;
+  std::vector<void*> mPresentSets;
+  std::vector<void*> mBloomExtractSets;
+  std::vector<void*> mBloomBlurSets;
+  std::vector<void*> mCompositeSets;
+
+  TextureAtlas mShadowAtlas;
+  TextureAtlas mCascadeAtlas;
 
   void* mBackbufferHandle = nullptr; // VkImage owned by the swapchain
   u32   mWidth            = 1280;

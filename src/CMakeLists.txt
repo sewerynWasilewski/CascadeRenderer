@@ -26,7 +26,10 @@ endif()
 
 add_library(renderer STATIC ${RENDERER_SOURCES})
 
-target_compile_definitions(renderer PRIVATE GLFW_INCLUDE_NONE)
+target_compile_definitions(renderer PRIVATE
+  GLFW_INCLUDE_NONE
+  SHADER_DIR="${SHADER_OUTPUT_DIR}"
+)
 
 target_include_directories(renderer PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}

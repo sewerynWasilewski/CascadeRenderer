@@ -94,3 +94,56 @@ TEST_CASE("PassBuilder::setRenderArea records the render area on the pass") {
   CHECK(pass.render_area.width  == 24);
   CHECK(pass.render_area.height == 32);
 }
+
+TEST_CASE("Renderer::init owns and releases its pipeline/sampler/layout resources") {
+  struct CountingBackend final : MockBackend {
+    int pipelinesCreated = 0, pipelinesDestroyed = 0;
+    int samplersCreated = 0, samplersDestroyed = 0;
+    int layoutsCreated = 0, layoutsDestroyed = 0;
+    int setsCreated = 0, setsDestroyed = 0;
+
+    void* createPipeline(const RHIPipelineDesc&) override {
+      ++pipelinesCreated;
+      return reinterpret_cast<void*>(0x1000);
+    }
+    void* createComputePipeline(const RHIComputePipelineDesc&) override {
+      ++pipelinesCreated;
+      return reinterpret_cast<void*>(0x2000);
+    }
+    void destroyPipeline(void*) override { ++pipelinesDestroyed; }
+
+    void* createSampler(const RHISamplerDesc&) override {
+      ++samplersCreated;
+      return reinterpret_cast<void*>(0x3000);
+    }
+    void destroySampler(void*) override { ++samplersDestroyed; }
+
+    void* createDescriptorSetLayout(const RHIDescriptorBinding*, u32) override {
+      ++layoutsCreated;
+      return reinterpret_cast<void*>(0x4000);
+    }
+    void destroyDescriptorSetLayout(void*) override { ++layoutsDestroyed; }
+
+    void* allocateDescriptorSet(void*) override {
+      ++setsCreated;
+      return reinterpret_cast<void*>(0x5000);
+    }
+    void freeDescriptorSet(void*) override { ++setsDestroyed; }
+  };
+
+  CountingBackend backend;
+  {
+    Renderer renderer;
+    renderer.init(&backend, RendererDesc{});
+    CHECK(renderer.backend() == &backend);
+  }
+
+  CHECK(backend.pipelinesCreated == 8); // 7 raster + 1 compute
+  CHECK(backend.pipelinesDestroyed == 8);
+  CHECK(backend.samplersCreated == 3);
+  CHECK(backend.samplersDestroyed == 3);
+  CHECK(backend.layoutsCreated == 6);
+  CHECK(backend.layoutsDestroyed == 6);
+  CHECK(backend.setsCreated == 6); // 6 per-frame-set pools, 1 frame in flight in MockBackend
+  CHECK(backend.setsDestroyed == 6);
+}
