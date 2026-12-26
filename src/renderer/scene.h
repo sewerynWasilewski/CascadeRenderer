@@ -32,6 +32,13 @@ struct Mesh {
   u32 firstIndex = 0;
   u32 indexCount = 0;
 
+  std::string diffuseTexturePath; // from map_Kd, relative to sourcePath's directory; empty = no material
+  glm::vec3   diffuseColor{1.0f}; // from Kd; always set, independent of diffuseTexturePath
+
+  // kNoTexture, not 0 - a valid texture can legitimately be index 0.
+  static constexpr u32 kNoTexture = 0xFFFFFFFFu;
+  u32 textureIndex = kNoTexture;
+
   bool valid() const { return indexCount > 0; }
 };
 

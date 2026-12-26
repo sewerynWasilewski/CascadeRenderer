@@ -5,6 +5,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -51,6 +53,7 @@ void forEachTriangle(const tinyobj::mesh_t& mesh, std::size_t faceOffset,
 
 ModelLoadResult buildFromParsed(const tinyobj::attrib_t& attrib,
                                 const std::vector<tinyobj::shape_t>& shapes,
+                                const std::vector<tinyobj::material_t>& materials,
                                 const std::string& sourceName,
                                 Scene& scene) {
   ModelLoadResult result;
@@ -133,6 +136,10 @@ ModelLoadResult buildFromParsed(const tinyobj::attrib_t& attrib,
   const std::size_t vertexBase = scene.vertices.size();
   const std::size_t indexBase  = scene.indices.size();
 
+  // map_Kd paths in the .mtl are relative to the .obj's own directory - resolve them here,
+  // once, instead of leaving every caller to redo dirname(sourcePath) + diffuseTexturePath.
+  const std::filesystem::path baseDir = std::filesystem::path(sourceName).parent_path();
+
   std::unordered_map<VertexKey, u32, VertexKeyHash> unique;
   unique.reserve(vertexCount);
 
@@ -142,10 +149,16 @@ ModelLoadResult buildFromParsed(const tinyobj::attrib_t& attrib,
       continue;
     }
 
-    const std::size_t localFirst = indices.size();
+    // A shape can switch materials mid-stream (usemtl inside one o/g block) - group its
+    // triangles by material first, so each group becomes its own Mesh sampling one texture.
+    std::map<int, std::vector<u32>> byMaterial;
 
     std::size_t offset = 0;
+    std::size_t faceIndex = 0;
     for (unsigned int faceVerts : mesh.num_face_vertices) {
+      const int materialId = faceIndex < mesh.material_ids.size() ? mesh.material_ids[faceIndex] : -1;
+      std::vector<u32>& group = byMaterial[materialId];
+
       forEachTriangle(mesh, offset, faceVerts,
                       [&](const tinyobj::index_t& a, const tinyobj::index_t& b,
                           const tinyobj::index_t& c) {
@@ -175,19 +188,32 @@ ModelLoadResult buildFromParsed(const tinyobj::attrib_t& attrib,
             vertices.push_back(vertex);
           }
 
-          indices.push_back(static_cast<u32>(vertexBase + it->second));
+          group.push_back(static_cast<u32>(vertexBase + it->second));
         }
       });
       offset += faceVerts;
+      ++faceIndex;
     }
 
-    Mesh out;
-    out.name       = shape.name;
-    out.sourcePath = sourceName;
-    out.transform  = glm::mat4(1.0f);
-    out.firstIndex = static_cast<u32>(indexBase + localFirst);
-    out.indexCount = static_cast<u32>(indices.size() - localFirst);
-    meshes.push_back(out);
+    for (const auto& [materialId, groupIndices] : byMaterial) {
+      const std::size_t localFirst = indices.size();
+      indices.insert(indices.end(), groupIndices.begin(), groupIndices.end());
+
+      Mesh out;
+      out.name       = shape.name;
+      out.sourcePath = sourceName;
+      out.transform  = glm::mat4(1.0f);
+      out.firstIndex = static_cast<u32>(indexBase + localFirst);
+      out.indexCount = static_cast<u32>(indices.size() - localFirst);
+      if (materialId >= 0 && static_cast<std::size_t>(materialId) < materials.size()) {
+        const tinyobj::material_t& mat = materials[static_cast<std::size_t>(materialId)];
+        if (!mat.diffuse_texname.empty()) {
+          out.diffuseTexturePath = (baseDir / mat.diffuse_texname).string();
+        }
+        out.diffuseColor = glm::vec3(mat.diffuse[0], mat.diffuse[1], mat.diffuse[2]);
+      }
+      meshes.push_back(out);
+    }
   }
 
   if (vertexBase + vertices.size() > UINT32_MAX || indexBase + indices.size() > UINT32_MAX) {
@@ -225,7 +251,7 @@ ModelLoadResult loadOBJFromMemory(const std::string& objText,
     return result;
   }
 
-  return buildFromParsed(reader.GetAttrib(), reader.GetShapes(), sourceName, scene);
+  return buildFromParsed(reader.GetAttrib(), reader.GetShapes(), reader.GetMaterials(), sourceName, scene);
 }
 
 ModelLoadResult loadOBJ(const std::string& path, Scene& scene) {
@@ -236,5 +262,5 @@ ModelLoadResult loadOBJ(const std::string& path, Scene& scene) {
     return result;
   }
 
-  return buildFromParsed(reader.GetAttrib(), reader.GetShapes(), path, scene);
+  return buildFromParsed(reader.GetAttrib(), reader.GetShapes(), reader.GetMaterials(), path, scene);
 }

@@ -4,6 +4,7 @@ set(RENDERER_SOURCES
   renderer/model_loader.cpp
   renderer/model_registry.cpp
   renderer/light_registry.cpp
+  renderer/texture_registry.cpp
   renderer/texture_atlas.cpp
   renderer/renderer.cpp
   renderer/shader_loader.cpp
@@ -33,6 +34,7 @@ target_include_directories(renderer PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/../vendor/imgui
   ${CMAKE_CURRENT_SOURCE_DIR}/../vendor/imgui/backends
   ${CMAKE_CURRENT_SOURCE_DIR}/../vendor/glfw/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../vendor/stb
 )
 
 target_include_directories(renderer PRIVATE ${TINYOBJLOADER_INCLUDE_DIR})
