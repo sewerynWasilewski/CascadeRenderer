@@ -761,7 +761,7 @@ void RenderGraph::dumpJSON(const char* path) const {
   for (u32 i = 0; i < static_cast<u32>(mPasses.size()); i++) {
     const RGPassData& p = mPasses[i];
     const bool culled = p.ref_count == 0 && !(p.flags & RG_PASS_NEVER_CULL);
-    fprintf(f, "    {\"id\":%u,\"name\":\"%s\",\"queue\":%u,\"global_index\":", i, p.name, (u32)p.queue);
+    fprintf(f, "    {\"id\":%u,\"name\":\"%s\",\"queue\":%u,\"ref_count\":%u,\"global_index\":", i, p.name, (u32)p.queue, p.ref_count);
     id_or_null(p.global_index);
     fprintf(f, ",\"culled\":%s}%s\n", culled ? "true" : "false", i + 1 < mPasses.size() ? "," : "");
   }
@@ -786,6 +786,19 @@ void RenderGraph::dumpJSON(const char* path) const {
     fprintf(f, ",\"offset\":%llu,\"size\":%llu,\"byte_size\":%llu}%s\n",
       (unsigned long long)r.physical_range.offset, (unsigned long long)r.physical_range.size,
       (unsigned long long)byteSize, i + 1 < mResources.size() ? "," : "");
+  }
+  fprintf(f, "  ],\n");
+
+  // Raw read/write declarations, one per b.read()/b.write() call - unlike "edges" below (which
+  // only covers write->read pairs matched *inside* this graph), this also covers a pure read of
+  // an externally-fed resource (e.g. an imported buffer a CPU upload writes outside the graph),
+  // which has no in-graph writer and so never gets an edge.
+  fprintf(f, "  \"usages\": [\n");
+  for (u32 i = 0; i < static_cast<u32>(mUsages.size()); i++) {
+    const RGResourceUsage& u = mUsages[i];
+    fprintf(f, "    {\"pass_id\":%u,\"resource_id\":%u,\"version\":%u,\"is_write\":%s}%s\n",
+      u.pass_id, u.resource_id, u.version, u.is_write ? "true" : "false",
+      i + 1 < mUsages.size() ? "," : "");
   }
   fprintf(f, "  ],\n");
 

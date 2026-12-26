@@ -24,6 +24,20 @@ struct Vertex {
 
 static_assert(sizeof(Vertex) == 32, "Vertex layout must stay 32 bytes");
 
+// One OBJ material, shared by every Mesh that references it (by index) - not duplicated per
+// mesh. Mirrors an editable "material asset" (texture/color slots you can assign), independent
+// of any one mesh's geometry.
+struct Material {
+  std::string diffuseTexturePath; // from map_Kd; empty = no diffuse texture
+  glm::vec3   diffuseColor{1.0f}; // from Kd; always set, independent of diffuseTexturePath
+  std::string normalTexturePath;  // from map_Disp (this asset's normal-map convention); empty = none
+
+  // kNoTexture, not 0 - a valid texture can legitimately be index 0.
+  static constexpr u32 kNoTexture = 0xFFFFFFFFu;
+  u32 textureIndex       = kNoTexture; // resolved via TextureRegistry::loadTexture() after loading
+  u32 normalTextureIndex = kNoTexture;
+};
+
 struct Mesh {
   std::string name;
   std::string sourcePath; // file the loader will read
@@ -31,6 +45,10 @@ struct Mesh {
 
   u32 firstIndex = 0;
   u32 indexCount = 0;
+
+  // Index into Scene::materials / ModelAsset::materials; kNoMaterial if the source face had none.
+  static constexpr u32 kNoMaterial = 0xFFFFFFFFu;
+  u32 materialIndex = kNoMaterial;
 
   bool valid() const { return indexCount > 0; }
 };
@@ -41,6 +59,7 @@ struct Scene {
   std::vector<Vertex>        vertices;
   std::vector<u32>           indices;
   std::vector<Mesh>          meshes;
+  std::vector<Material>      materials;
 };
 
 struct SceneBounds {
@@ -69,9 +88,10 @@ struct ModelAsset {
 
   void* vertexBuffer = nullptr;
   void* indexBuffer  = nullptr;
-  RHIMemoryBlock vertexMemBlock = {}; 
-  RHIMemoryBlock indexMemBlock = {}; 
-  std::vector<Mesh> submeshes;
+  RHIMemoryBlock vertexMemBlock = {};
+  RHIMemoryBlock indexMemBlock = {};
+  std::vector<Mesh>     submeshes;
+  std::vector<Material> materials;
 };
 
 // One placed instance of a ModelAsset: just a handle + a transform, no GPU resources of its

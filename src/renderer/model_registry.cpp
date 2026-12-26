@@ -51,6 +51,7 @@ ModelHandle ModelRegistry::addWithHandle(IRHIBackend* backend, ModelHandle handl
   asset.vertexCount  = static_cast<u32>(geometry.vertices.size());
   asset.indexCount   = static_cast<u32>(geometry.indices.size());
   asset.submeshes    = std::move(geometry.meshes);
+  asset.materials    = std::move(geometry.materials);
   asset.vertexBuffer = vertexBufData.buffer;
   asset.vertexMemBlock = vertexBufData.memoryBlock;
   asset.indexBuffer  = indexBufData.buffer;

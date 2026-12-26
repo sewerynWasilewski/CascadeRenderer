@@ -67,11 +67,18 @@ float sampleAtlasShadowPCF(sampler2D atlasTex, vec3 worldPos, mat4 viewProj, vec
 
   vec2 atlasUv = atlasRect.xy + localUv * atlasRect.zw;
   vec2 texel   = 1.0 / vec2(textureSize(atlasTex, 0));
+  // Inset half a texel from the tile's true edge - this sampler filters LINEAR, which blends
+  // with whatever texel is physically adjacent regardless of the queried coordinate. Clamping
+  // only to the exact edge still lets that hardware blend reach one texel into the next tile;
+  // half a texel of margin is the most a bilinear tap can reach from its query point.
+  vec2 tileMin = atlasRect.xy + texel;
+  vec2 tileMax = atlasRect.xy + atlasRect.zw - texel;
 
   float shadow = 0.0;
   for (int y = -1; y <= 1; y++) {
     for (int x = -1; x <= 1; x++) {
-      float closestDepth = texture(atlasTex, atlasUv + vec2(x, y) * texel).r;
+      vec2 sampleUv = clamp(atlasUv + vec2(x, y) * texel, tileMin, tileMax);
+      float closestDepth = texture(atlasTex, sampleUv).r;
       shadow += (lightNdc.z - kShadowBias > closestDepth) ? 0.0 : 1.0;
     }
   }
@@ -91,7 +98,7 @@ void main() {
   float depth = texture(gbufferDepth, inUv).r;
 
   if (depth >= 1.0) {
-    outHdr = vec4(pc.ambient.rgb, 1.0);
+    outHdr = vec4(0.0, 0.0, 0.0, 1.0);
     return;
   }
 

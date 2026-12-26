@@ -32,6 +32,7 @@ struct MockBackend : IRHIBackend {
   void           dispatch(void*, u32, u32, u32)                     override {}
   void*          createSampler(const RHISamplerDesc&)              override { return reinterpret_cast<void*>(0xDEAD); }
   void           destroySampler(void*)                             override {}
+  void           uploadImageData(void* imageHandle, u32 width, u32 height, const void* pixels, u64 dataSize) {}; 
   void           createSwapChain(void*, u32, u32)                   override {}
   void           beginFrame()                                      override {}
   void           endFrame()                                        override {}
@@ -39,6 +40,7 @@ struct MockBackend : IRHIBackend {
   void*          getCurrentCommandBuffer()                    const override { return nullptr; }
   u32            getCurrentFrameIndex()                       const override { return 0; }
   u32            getMaxFramesInFlight()                       const override { return 1; }
+  u32            getMaxSamplerArrayCount()                    const override { return 128; }
   void*          getCurrentSwapchainTarget()                  const override { return nullptr; }
   void*          getCurrentSwapchainImage()                   const override { return nullptr; }
   void           getSwapchainExtent(u32& w, u32& h)           const override { w = 0; h = 0; }

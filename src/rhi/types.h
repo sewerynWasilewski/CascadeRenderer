@@ -65,6 +65,7 @@ enum RHIUsage : u32 {
   RHI_USAGE_UNIFORM_BUFFER     = 1 << 8,
   RHI_USAGE_PRESENT_SRC        = 1 << 9,  // handed off to the presentation engine; terminal usage, nothing may follow it this frame
   RHI_USAGE_STORAGE_BUFFER     = 1 << 10,
+  RHI_USAGE_STAGING_BUFFER     = 1 << 11,
 };
 
 // Transition: normal usage change. Aliasing: memory reuse — receiver starts from UNDEFINED layout.
@@ -227,4 +228,5 @@ struct RHIDescriptorWrite {
   void*             bufferHandle  = nullptr;
   u64               bufferOffset  = 0;
   u64               bufferRange   = 0;
+  u32               arrayElement  = 0; // index within binding's array, for RHIDescriptorBinding::count > 1
 };
