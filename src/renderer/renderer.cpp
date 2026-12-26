@@ -1,8 +1,11 @@
 #include "renderer.h"
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <stdexcept>
 #include <vector>
 
+#include "model_loader.h"
 #include "push_constants.h"
 
 #ifdef RENDERER_VULKAN
@@ -19,6 +22,54 @@ std::vector<void*> allocatePerFrameSets(IRHIBackend* backend, void* layout, u32 
 
 void freePerFrameSets(IRHIBackend* backend, const std::vector<void*>& sets) {
   for (void* set : sets) backend->freeDescriptorSet(set);
+}
+
+std::array<Vertex, 24> cubeVertices() {
+  auto face = [](glm::vec3 n, glm::vec3 u, glm::vec3 v, int base, std::array<Vertex, 24>& out) {
+    const glm::vec3 c = n * 0.5f;
+    const glm::vec2 uvs[4] = { {0, 0}, {1, 0}, {1, 1}, {0, 1} };
+    const float s[4] = { -1, 1, 1, -1 };
+    const float t[4] = { -1, -1, 1, 1 };
+    for (int i = 0; i < 4; i++) {
+      out[base + i] = Vertex{ c + u * (s[i] * 0.5f) + v * (t[i] * 0.5f), n, uvs[i] };
+    }
+  };
+
+  std::array<Vertex, 24> verts{};
+  face({ 1, 0, 0}, {0, 1, 0}, {0, 0, 1}, 0,  verts);
+  face({-1, 0, 0}, {0, 0, 1}, {0, 1, 0}, 4,  verts);
+  face({ 0, 1, 0}, {0, 0, 1}, {1, 0, 0}, 8,  verts);
+  face({ 0,-1, 0}, {1, 0, 0}, {0, 0, 1}, 12, verts);
+  face({ 0, 0, 1}, {1, 0, 0}, {0, 1, 0}, 16, verts);
+  face({ 0, 0,-1}, {0, 1, 0}, {1, 0, 0}, 20, verts);
+  return verts;
+}
+
+std::array<u32, 36> cubeIndices() {
+  std::array<u32, 36> idx{};
+  for (u32 face = 0; face < 6; face++) {
+    const u32 base = face * 4;
+    const u32 o = face * 6;
+    idx[o + 0] = base + 0; idx[o + 1] = base + 1; idx[o + 2] = base + 2;
+    idx[o + 3] = base + 0; idx[o + 4] = base + 2; idx[o + 5] = base + 3;
+  }
+  return idx;
+}
+
+Scene makeCubeScene() {
+  const std::array<Vertex, 24> verts = cubeVertices();
+  const std::array<u32, 36>    idx   = cubeIndices();
+
+  Scene scene;
+  scene.vertices.assign(verts.begin(), verts.end());
+  scene.indices.assign(idx.begin(), idx.end());
+
+  Mesh mesh;
+  mesh.name       = "cube";
+  mesh.firstIndex = 0;
+  mesh.indexCount = static_cast<u32>(idx.size());
+  scene.meshes.push_back(mesh);
+  return scene;
 }
 
 } // namespace
@@ -64,6 +115,91 @@ void Renderer::createSwapChain(void* nativeSurface, u32 framebufferWidth, u32 fr
 
 void Renderer::beginFrame() { mBackend->beginFrame(); }
 void Renderer::endFrame()   { mBackend->endFrame(); }
+
+ModelHandle Renderer::loadModel(const std::string& path, std::string* error) {
+  Scene scene;
+  const ModelLoadResult result = loadOBJ(path, scene);
+  if (!result.ok) {
+    if (error) *error = result.error;
+    return ModelHandle{};
+  }
+  if (error) error->clear();
+  return addModel(std::move(scene), path);
+}
+
+ModelHandle Renderer::addModel(Scene geometry, const std::string& sourcePath) {
+  PendingModelAdd pending;
+  pending.handle     = mModels.reserveHandle();
+  pending.sourcePath = sourcePath;
+  pending.geometry   = std::move(geometry);
+  const ModelHandle handle = pending.handle;
+  mPendingModelAdds.push_back(std::move(pending));
+  return handle;
+}
+
+ModelHandle Renderer::addDefaultCube() {
+  return addModel(makeCubeScene(), "");
+}
+
+void Renderer::removeModel(ModelHandle handle) {
+  if (!handle.valid()) return;
+
+  // Not uploaded yet: cancel the queued add instead of queuing a removal.
+  auto pending = std::find_if(mPendingModelAdds.begin(), mPendingModelAdds.end(),
+    [&](const PendingModelAdd& add) { return add.handle == handle; });
+  if (pending != mPendingModelAdds.end()) {
+    mPendingModelAdds.erase(pending);
+    return;
+  }
+
+  if (std::find(mPendingModelRemovals.begin(), mPendingModelRemovals.end(), handle)
+      == mPendingModelRemovals.end()) {
+    mPendingModelRemovals.push_back(handle);
+  }
+}
+
+const ModelAsset* Renderer::model(ModelHandle handle) const {
+  return mModels.find(handle);
+}
+
+LightHandle Renderer::addLight(LightType type, glm::vec3 position, glm::vec3 direction, glm::vec3 color,
+                               float intensity, float range,
+                               float innerConeAngleDeg, float outerConeAngleDeg) {
+  return mLights.add(type, position, direction, color, intensity, range,
+                     innerConeAngleDeg, outerConeAngleDeg);
+}
+
+void Renderer::removeLight(LightHandle handle) {
+  mLights.remove(handle);
+}
+
+Light* Renderer::light(LightHandle handle) {
+  for (Light& l : mLights.lights()) {
+    if (l.handle == handle) return &l;
+  }
+  return nullptr;
+}
+
+const Light* Renderer::light(LightHandle handle) const {
+  return mLights.find(handle);
+}
+
+void Renderer::processPendingModelChanges() {
+  if (!mBackend) return;
+
+  if (!mPendingModelRemovals.empty()) {
+    mBackend->waitIdle(); // destroying buffers the GPU may still be reading
+    for (ModelHandle handle : mPendingModelRemovals) {
+      mModels.remove(mBackend, handle);
+    }
+    mPendingModelRemovals.clear();
+  }
+
+  for (PendingModelAdd& pending : mPendingModelAdds) {
+    mModels.addWithHandle(mBackend, pending.handle, pending.sourcePath, std::move(pending.geometry));
+  }
+  mPendingModelAdds.clear();
+}
 
 void Renderer::createResources() {
   if (mDesc.tileSizePx == 0)
@@ -234,7 +370,11 @@ void Renderer::createResources() {
 }
 
 void Renderer::shutdown() {
-  if (!mBackend) return;
+  if (!mBackend) {
+    mPendingModelAdds.clear();
+    mPendingModelRemovals.clear();
+    return;
+  }
 
   mBackend->waitIdle();
 
@@ -272,6 +412,10 @@ void Renderer::shutdown() {
   if (mCullSetLayout)         { mBackend->destroyDescriptorSetLayout(mCullSetLayout);         mCullSetLayout = nullptr; }
 
   mGraph.destroy();
+  mModels.destroyAll(mBackend);
+  mLights.destroyAll(mBackend);
+  mPendingModelAdds.clear();
+  mPendingModelRemovals.clear();
   mBackend = nullptr;
   mOwnedBackend.reset();
 }

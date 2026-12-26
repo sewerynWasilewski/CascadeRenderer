@@ -27,14 +27,25 @@ BufferData uploadBuffer(IRHIBackend* backend, const void* data, u64 size, u32 us
 
 } // namespace
 
+ModelHandle ModelRegistry::reserveHandle() {
+  return ModelHandle{ mNextId++ };
+}
+
 ModelHandle ModelRegistry::add(IRHIBackend* backend, const std::string& sourcePath, Scene geometry) {
+  const ModelHandle handle = reserveHandle();
+  return addWithHandle(backend, handle, sourcePath, std::move(geometry));
+}
+
+ModelHandle ModelRegistry::addWithHandle(IRHIBackend* backend, ModelHandle handle,
+                                         const std::string& sourcePath, Scene geometry) {
   const BufferData vertexBufData = uploadBuffer(backend, geometry.vertices.data(),
     geometry.vertices.size() * sizeof(Vertex), RHI_USAGE_VERTEX_BUFFER);
   const BufferData indexBufData = uploadBuffer(backend, geometry.indices.data(),
     geometry.indices.size() * sizeof(u32), RHI_USAGE_INDEX_BUFFER);
-  
+
   ModelAsset asset;
-  asset.handle       = ModelHandle{ mNextId++ };
+  asset.handle       = handle;
+  if (handle.id >= mNextId) mNextId = handle.id + 1;
   asset.sourcePath   = sourcePath;
   asset.bounds       = computeSceneBounds(geometry);
   asset.vertexCount  = static_cast<u32>(geometry.vertices.size());

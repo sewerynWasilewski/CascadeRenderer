@@ -1,10 +1,13 @@
 #pragma once
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "rg/RenderGraph.h"
 #include "scene.h"
 #include "texture_atlas.h"
+#include "model_registry.h"
+#include "light_registry.h"
 
 enum class RHIBackendType {
   Vulkan,
@@ -56,6 +59,24 @@ public:
 
   IRHIBackend* backend() const { return mBackend; }
 
+  // Scene data owned by the renderer. Model GPU-buffer changes are queued and applied at
+  // the start of the next renderFrame(); the application never touches the registries.
+  ModelHandle loadModel(const std::string& path, std::string* error = nullptr);
+  ModelHandle addModel(Scene geometry, const std::string& sourcePath = {});
+  ModelHandle addDefaultCube();
+  void        removeModel(ModelHandle handle);
+  const ModelAsset* model(ModelHandle handle) const;
+  const std::vector<ModelAsset>& models() const { return mModels.assets(); }
+
+  LightHandle addLight(LightType type, glm::vec3 position, glm::vec3 direction, glm::vec3 color,
+                       float intensity = 1.0f, float range = 10.0f,
+                       float innerConeAngleDeg = 20.0f, float outerConeAngleDeg = 30.0f);
+  void        removeLight(LightHandle handle);
+  const std::vector<Light>& lights() const { return mLights.lights(); }
+  Light*      light(LightHandle handle);
+  const Light* light(LightHandle handle) const;
+  u32         lightCount() const { return mLights.count(); }
+
   const void* getNativeHandles()          const { return mBackend->getNativeHandles(); }
   void*       getCurrentCommandBuffer()   const { return mBackend->getCurrentCommandBuffer(); }
   void*       getCurrentSwapchainTarget() const { return mBackend->getCurrentSwapchainTarget(); }
@@ -64,6 +85,13 @@ public:
 private:
   void createResources();
   void shutdown();
+  void processPendingModelChanges();
+
+  struct PendingModelAdd {
+    ModelHandle handle;
+    std::string sourcePath;
+    Scene       geometry;
+  };
 
   std::unique_ptr<IRHIBackend> mOwnedBackend;
   IRHIBackend*  mBackend = nullptr;
@@ -100,6 +128,11 @@ private:
 
   TextureAtlas mShadowAtlas;
   TextureAtlas mCascadeAtlas;
+
+  ModelRegistry mModels;
+  LightRegistry mLights;
+  std::vector<PendingModelAdd> mPendingModelAdds;
+  std::vector<ModelHandle>     mPendingModelRemovals;
 
   void* mBackbufferHandle = nullptr; // VkImage owned by the swapchain
   u32   mWidth            = 1280;

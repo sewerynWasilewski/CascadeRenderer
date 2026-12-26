@@ -147,3 +147,25 @@ TEST_CASE("Renderer::init owns and releases its pipeline/sampler/layout resource
   CHECK(backend.setsCreated == 6); // 6 per-frame-set pools, 1 frame in flight in MockBackend
   CHECK(backend.setsDestroyed == 6);
 }
+
+TEST_CASE("Renderer owns lights through its public API") {
+  MockBackend backend;
+  Renderer renderer;
+  renderer.init(&backend, RendererDesc{});
+
+  const LightHandle handle = renderer.addLight(LightType::Point, glm::vec3(1.0f, 2.0f, 3.0f),
+                                               glm::vec3(0.0f, -1.0f, 0.0f),
+                                               glm::vec3(1.0f, 0.5f, 0.25f), 4.0f, 9.0f);
+  REQUIRE(handle.valid());
+  CHECK(renderer.lightCount() == 1);
+  REQUIRE(renderer.light(handle) != nullptr);
+  CHECK(renderer.light(handle)->intensity == doctest::Approx(4.0f));
+  CHECK(renderer.light(handle)->range == doctest::Approx(9.0f));
+
+  renderer.light(handle)->intensity = 2.0f;
+  CHECK(renderer.light(handle)->intensity == doctest::Approx(2.0f));
+
+  renderer.removeLight(handle);
+  CHECK(renderer.lightCount() == 0);
+  CHECK(renderer.light(handle) == nullptr);
+}

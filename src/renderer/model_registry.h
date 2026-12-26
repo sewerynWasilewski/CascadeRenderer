@@ -9,6 +9,9 @@
 class ModelRegistry {
 public:
   ModelHandle add(IRHIBackend* backend, const std::string& sourcePath, Scene geometry);
+  ModelHandle reserveHandle();
+  ModelHandle addWithHandle(IRHIBackend* backend, ModelHandle handle,
+                            const std::string& sourcePath, Scene geometry);
   void        remove(IRHIBackend* backend, ModelHandle handle);
   void        destroyAll(IRHIBackend* backend);
 
