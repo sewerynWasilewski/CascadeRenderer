@@ -6,16 +6,27 @@ layout(location = 2) in vec2 inUv;
 
 layout(location = 0) out vec3 outNormal;
 layout(location = 1) out vec2 outUv;
+layout(location = 2) flat out uint outTextureIndex;
+layout(location = 3) out vec3 outDiffuseColor;
 
-layout(push_constant) uniform PushConstants {
-  mat4 mvp;   // projection * view * model
-  mat4 model; // object -> world, used for the normal
-} pc;
+struct ObjectData {
+  mat4 mvp;
+  mat4 model;
+  uint textureIndex;
+  vec3 diffuseColor;
+};
+
+layout(set = 0, binding = 1) readonly buffer ObjectDataBuffer {
+  ObjectData objects[];
+};
 
 void main() {
-  gl_Position = pc.mvp * vec4(inPosition, 1.0);
+  ObjectData obj = objects[gl_InstanceIndex];
 
-  outNormal = mat3(pc.model) * inNormal;
+  gl_Position = obj.mvp * vec4(inPosition, 1.0);
 
+  outNormal = mat3(obj.model) * inNormal;
   outUv = inUv;
+  outTextureIndex = obj.textureIndex;
+  outDiffuseColor = obj.diffuseColor;
 }

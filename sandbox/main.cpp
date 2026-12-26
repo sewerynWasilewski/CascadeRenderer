@@ -23,6 +23,7 @@
 #include "renderer/model_loader.h"
 #include "renderer/model_registry.h"
 #include "renderer/texture_atlas.h"
+#include "renderer/texture_registry.h"
 
 #include "app/debug_ui.h"
 #include "app/gpu_profiler_ui.h"
@@ -253,6 +254,16 @@ void freePerFrameSets(IRHIBackend* backend, const std::vector<void*>& sets) {
   for (void* set : sets) backend->freeDescriptorSet(set);
 }
 
+// Loads each mesh's diffuse texture (if any) and stores the resulting GPU array index on the
+// mesh, so the draw loop never has to re-resolve diffuseTexturePath -> index itself.
+void resolveMeshTextures(IRHIBackend* backend, TextureRegistry& textures, Scene& scene) {
+  for (Mesh& mesh : scene.meshes) {
+    mesh.textureIndex = mesh.diffuseTexturePath.empty()
+      ? Mesh::kNoTexture
+      : textures.loadTexture(backend, mesh.diffuseTexturePath);
+  }
+}
+
 // Grow-only storage buffer rebuilt from CPU data every frame - same pattern as LightRegistry's
 // own buffer, for data (like per-light shadow matrices) that isn't owned by a registry.
 //
@@ -372,12 +383,16 @@ int main(int argc, char** argv) {
     world.camera.setAspect(static_cast<float>(fbWidth) / static_cast<float>(fbHeight));
 
     ModelRegistry registry;
+    TextureRegistry textureRegistry;
     if (modelPath) {
+      resolveMeshTextures(backend, textureRegistry, initialModel);
       const ModelHandle handle = registry.add(backend, modelPath, std::move(initialModel));
       world.instances.push_back(ModelInstance{ handle, glm::mat4(1.0f), false });
       frameCamera(world, registry);
     } else {
-      const ModelHandle handle = registry.add(backend, "", makeCubeScene());
+      Scene cube = makeCubeScene();
+      resolveMeshTextures(backend, textureRegistry, cube);
+      const ModelHandle handle = registry.add(backend, "", std::move(cube));
       world.instances.push_back(ModelInstance{ handle, glm::mat4(1.0f), true });
     }
 
@@ -396,12 +411,26 @@ int main(int argc, char** argv) {
     // pattern as shadowAtlas above. Grid size must match kNumCascades.
     TextureAtlas cascadeAtlas(2, 4096);
     GrowableBuffer cascadeDataBuffer; // one GPUCascadeData, rebuilt every frame
+    GrowableBuffer objectDataBuffer;  // ObjectData[], rebuilt every frame - see the GBuffer pass
 
     const RHIVertexAttribute cubeAttributes[3] = {
       { 0, offsetof(Vertex, position), RHI_VERTEX_FLOAT3 },
       { 1, offsetof(Vertex, normal),   RHI_VERTEX_FLOAT3 },
       { 2, offsetof(Vertex, uv),       RHI_VERTEX_FLOAT2 },
     };
+
+    if (backend->getMaxSamplerArrayCount() < TextureRegistry::kShaderArrayCapacity) {
+      throw std::runtime_error("Device's sampler array limit is below TextureRegistry::kShaderArrayCapacity");
+    }
+
+    // binding 0: texture array (TextureRegistry). binding 1: per-object SSBO, gl_InstanceIndex.
+    RHIDescriptorBinding gbufferBindings[2] = {
+      { TextureRegistry::kTextureSetBinding, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER,
+        TextureRegistry::kShaderArrayCapacity, RHI_SHADER_STAGE_FRAGMENT },
+      { 1, RHI_DESCRIPTOR_STORAGE_BUFFER, 1,
+        static_cast<u32>(RHI_SHADER_STAGE_VERTEX | RHI_SHADER_STAGE_FRAGMENT) },
+    };
+    void* gbufferSetLayout = backend->createDescriptorSetLayout(gbufferBindings, 2);
 
     // GBuffer pass: writes albedo + normal (MRT) + depth
     RHIPipelineDesc gbufferPipelineDesc{};
@@ -411,11 +440,15 @@ int main(int argc, char** argv) {
     gbufferPipelineDesc.colorFormats[1]       = RHI_FORMAT_RGBA16_FLOAT; // normal - needs negative components, UNORM would clamp them
     gbufferPipelineDesc.colorAttachmentCount  = 2;
     gbufferPipelineDesc.depthFormat           = RHI_FORMAT_D32_FLOAT;
-    gbufferPipelineDesc.pushConstantSize      = sizeof(GbufferPC);
     gbufferPipelineDesc.vertexAttributes      = cubeAttributes;
     gbufferPipelineDesc.vertexAttributeCount  = 3;
     gbufferPipelineDesc.vertexStride          = sizeof(Vertex);
+    gbufferPipelineDesc.descriptorSetLayout   = gbufferSetLayout;
     void* gbufferPipeline = backend->createPipeline(gbufferPipelineDesc);
+
+    // One set per frame-in-flight, same reasoning as lightingSets/cullSets below.
+    std::vector<void*> gbufferSets = allocatePerFrameSets(backend, gbufferSetLayout, backend->getMaxFramesInFlight());
+    for (void* set : gbufferSets) textureRegistry.writeDescriptors(backend, set);
 
     // Shadow pass: depth-only, renders every instance from the directional light's view.
     // Only position is bound - shadow.vert doesn't read normal/uv.
@@ -838,35 +871,73 @@ int main(int argc, char** argv) {
           }
         );
 
+        // One ObjectData entry per surviving submesh, indexed via gl_InstanceIndex (set
+        // below as drawIndexed()'s firstInstance).
+        struct GBufferDrawCmd {
+          void* vertexBuffer;
+          void* indexBuffer;
+          u32   firstIndex;
+          u32   indexCount;
+        };
+        std::vector<ObjectData>     objectData;
+        std::vector<GBufferDrawCmd> gbufferDraws;
+        {
+          const glm::mat4 viewProjection = world.camera.viewProjection();
+          const Frustum   frustum        = extractFrustum(viewProjection);
+
+          for (const ModelInstance& instance : world.instances) {
+            const ModelAsset* asset = registry.find(instance.handle);
+            if (!asset) continue;
+
+            const glm::vec3 worldCenter = glm::vec3(instance.transform * glm::vec4(asset->bounds.center, 1.0f));
+            const float     worldRadius = asset->bounds.radius * maxBasisVectorLength(instance.transform);
+            if (!frustumContainsSphere(frustum, worldCenter, worldRadius)) continue;
+
+            for (const Mesh& mesh : asset->submeshes) {
+              const glm::mat4 model = instance.transform * mesh.transform;
+              ObjectData obj{};
+              obj.mvp          = viewProjection * model;
+              obj.model        = model;
+              obj.textureIndex = mesh.textureIndex;
+              obj.diffuseColor = mesh.diffuseColor;
+              objectData.push_back(obj);
+              gbufferDraws.push_back({asset->vertexBuffer, asset->indexBuffer, mesh.firstIndex, mesh.indexCount});
+            }
+          }
+        }
+
+        uploadToGrowableBuffer(backend, objectDataBuffer, objectData.data(),
+                                static_cast<u32>(objectData.size() * sizeof(ObjectData)));
+        RGResourceHandle objectDataBuf = rg.importBuffer("objectData", RHI_MEMORY_CPU_TO_GPU,
+          RHIBufferDesc{objectDataBuffer.capacity, RHI_USAGE_STORAGE_BUFFER}, objectDataBuffer.handle);
+
         rg.addPass("GBuffer", RG_PASS_RASTER,
           [&](RenderGraph::PassBuilder& b) {
             gAlbedo = b.write(gAlbedo, RHI_USAGE_COLOR_ATTACHMENT);
             gNormal = b.write(gNormal, RHI_USAGE_COLOR_ATTACHMENT);
             gDepth  = b.write(gDepth,  RHI_USAGE_DEPTH_ATTACHMENT);
+            objectDataBuf = b.read(objectDataBuf, RHI_USAGE_STORAGE_BUFFER);
           },
-          [&](RGResources&, void* cmd) {
+          [&](RGResources& res, void* cmd) {
+            void* gbufferSet = gbufferSets[backend->getCurrentFrameIndex()];
+
+            RHIDescriptorWrite objectWrite{
+              .binding = 1,
+              .type = RHI_DESCRIPTOR_STORAGE_BUFFER,
+              .bufferHandle = res.get(objectDataBuf),
+              .bufferOffset = 0,
+              .bufferRange = objectDataBuffer.capacity,
+            };
+            backend->updateDescriptorSet(gbufferSet, &objectWrite, 1);
+
             backend->bindPipeline(cmd, gbufferPipeline);
+            backend->bindDescriptorSet(cmd, gbufferPipeline, 0, gbufferSet);
 
-            const glm::mat4 viewProjection = world.camera.viewProjection();
-            const Frustum   frustum        = extractFrustum(viewProjection);
-
-            for (const ModelInstance& instance : world.instances) {
-              const ModelAsset* asset = registry.find(instance.handle);
-              if (!asset) continue;
-
-              const glm::vec3 worldCenter = glm::vec3(instance.transform * glm::vec4(asset->bounds.center, 1.0f));
-              const float     worldRadius = asset->bounds.radius * maxBasisVectorLength(instance.transform);
-              if (!frustumContainsSphere(frustum, worldCenter, worldRadius)) continue;
-
-              backend->bindVertexBuffer(cmd, asset->vertexBuffer, 0);
-              backend->bindIndexBuffer(cmd, asset->indexBuffer, 0);
-
-              for (const Mesh& mesh : asset->submeshes) {
-                const glm::mat4 model = instance.transform * mesh.transform;
-                GbufferPC pc{ viewProjection * model, model };
-                backend->pushConstants(cmd, gbufferPipeline, RHI_SHADER_STAGE_VERTEX, 0, sizeof(pc), &pc);
-                backend->drawIndexed(cmd, mesh.indexCount, 1, mesh.firstIndex, 0, 0);
-              }
+            for (u32 i = 0; i < gbufferDraws.size(); ++i) {
+              const GBufferDrawCmd& draw = gbufferDraws[i];
+              backend->bindVertexBuffer(cmd, draw.vertexBuffer, 0);
+              backend->bindIndexBuffer(cmd, draw.indexBuffer, 0);
+              backend->drawIndexed(cmd, draw.indexCount, 1, draw.firstIndex, 0, i);
             }
           }
         );
@@ -1083,7 +1154,9 @@ int main(int argc, char** argv) {
           world.camera.setPosition({0.0f, 0.0f, 3.0f});
           world.camera.setRotation(-90.0f, 0.0f);
 
-          const ModelHandle handle = registry.add(backend, "", makeCubeScene());
+          Scene cube = makeCubeScene();
+          resolveMeshTextures(backend, textureRegistry, cube);
+          const ModelHandle handle = registry.add(backend, "", std::move(cube));
           world.instances.push_back(ModelInstance{ handle, glm::mat4(1.0f), true });
 
           currentModelPath.clear();
@@ -1095,6 +1168,8 @@ int main(int argc, char** argv) {
             loadError = r.error;
           } else {
             printSceneStats(modelPathInput, loaded);
+            resolveMeshTextures(backend, textureRegistry, loaded);
+            for (void* set : gbufferSets) textureRegistry.writeDescriptors(backend, set);
             const ModelHandle handle = registry.add(backend, modelPathInput, std::move(loaded));
             world.instances.push_back(ModelInstance{ handle, glm::mat4(1.0f), false });
 
@@ -1138,7 +1213,10 @@ int main(int argc, char** argv) {
     backend->destroyPipeline(lightingPipeline);
     backend->destroyDescriptorSetLayout(lightingSetLayout);
 
+    freePerFrameSets(backend, gbufferSets);
+    textureRegistry.destroyAll(backend);
     backend->destroyPipeline(gbufferPipeline);
+    backend->destroyDescriptorSetLayout(gbufferSetLayout);
     backend->destroyPipeline(shadowPipeline);
 
     freePerFrameSets(backend, cullSets);
@@ -1149,12 +1227,13 @@ int main(int argc, char** argv) {
     lightRegistry.destroyAll(backend);
     destroyGrowableBuffer(backend, shadowInfoBuffer);
     destroyGrowableBuffer(backend, cascadeDataBuffer);
+    destroyGrowableBuffer(backend, objectDataBuffer);
 
     shutdownDebugUI();
-    }
+  }
 
-    glfwDestroyWindow(window);
-    glfwTerminate();
+  glfwDestroyWindow(window);
+  glfwTerminate();
 
-    return 0;
+  return 0;
 }
