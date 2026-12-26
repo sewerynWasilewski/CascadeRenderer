@@ -6,6 +6,7 @@
 #include "rg/RenderGraph.h"
 #include "scene.h"
 #include "texture_atlas.h"
+#include "texture_registry.h"
 #include "model_registry.h"
 #include "light_registry.h"
 
@@ -132,6 +133,7 @@ private:
   void* mCompositePipeline     = nullptr;
 
   void* mCullSetLayout         = nullptr;
+  void* mGbufferSetLayout      = nullptr;
   void* mLightingSetLayout     = nullptr;
   void* mPresentSetLayout      = nullptr;
   void* mBloomExtractSetLayout = nullptr;
@@ -143,6 +145,7 @@ private:
   void* mHdrSampler     = nullptr;
 
   std::vector<void*> mCullSets;
+  std::vector<void*> mGbufferSets;
   std::vector<void*> mLightingSets;
   std::vector<void*> mPresentSets;
   std::vector<void*> mBloomExtractSets;
@@ -154,10 +157,12 @@ private:
 
   ModelRegistry mModels;
   LightRegistry mLights;
+  TextureRegistry mTextures;
   std::vector<PendingModelAdd> mPendingModelAdds;
   std::vector<ModelHandle>     mPendingModelRemovals;
   GrowableBuffer mShadowInfoBuffer;
   GrowableBuffer mCascadeDataBuffer;
+  GrowableBuffer mObjectDataBuffer;
   float          mLastCpuRecordMs = 0.0f;
 
   void* mBackbufferHandle = nullptr; // VkImage owned by the swapchain

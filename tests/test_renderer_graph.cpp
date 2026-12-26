@@ -141,12 +141,12 @@ TEST_CASE("Renderer::init owns and releases its pipeline/sampler/layout resource
 
   CHECK(backend.pipelinesCreated == 8); // 7 raster + 1 compute
   CHECK(backend.pipelinesDestroyed == 8);
-  CHECK(backend.samplersCreated == 3);
-  CHECK(backend.samplersDestroyed == 3);
-  CHECK(backend.layoutsCreated == 6);
-  CHECK(backend.layoutsDestroyed == 6);
-  CHECK(backend.setsCreated == 6); // 6 per-frame-set pools, 1 frame in flight in MockBackend
-  CHECK(backend.setsDestroyed == 6);
+  CHECK(backend.samplersCreated == 4); // 3 direct + 1 dummy sampler from TextureRegistry
+  CHECK(backend.samplersDestroyed == 4);
+  CHECK(backend.layoutsCreated == 7);
+  CHECK(backend.layoutsDestroyed == 7);
+  CHECK(backend.setsCreated == 7); // 7 per-frame-set pools, 1 frame in flight in MockBackend
+  CHECK(backend.setsDestroyed == 7);
 }
 
 TEST_CASE("Renderer owns lights through its public API") {
