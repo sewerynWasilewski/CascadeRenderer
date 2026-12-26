@@ -129,16 +129,32 @@ ModelLoadResult buildFromParsed(const tinyobj::attrib_t& attrib,
     }
   }
 
-  std::vector<Vertex> vertices;
-  std::vector<u32>    indices;
-  std::vector<Mesh>   meshes;
+  std::vector<Vertex>   vertices;
+  std::vector<u32>      indices;
+  std::vector<Mesh>     meshes;
+  std::vector<Material> sceneMaterials;
 
-  const std::size_t vertexBase = scene.vertices.size();
-  const std::size_t indexBase  = scene.indices.size();
+  const std::size_t vertexBase   = scene.vertices.size();
+  const std::size_t indexBase    = scene.indices.size();
+  const std::size_t materialBase = scene.materials.size();
 
-  // map_Kd paths in the .mtl are relative to the .obj's own directory - resolve them here,
-  // once, instead of leaving every caller to redo dirname(sourcePath) + diffuseTexturePath.
+  // map_Kd/map_Disp paths in the .mtl are relative to the .obj's own directory - resolve them
+  // here, once, instead of leaving every caller to redo dirname(sourcePath) + texturePath.
   const std::filesystem::path baseDir = std::filesystem::path(sourceName).parent_path();
+
+  // One Material per tinyobj material, 1:1 - shared by every Mesh that references it by index,
+  // not duplicated per mesh.
+  for (const tinyobj::material_t& mat : materials) {
+    Material m;
+    if (!mat.diffuse_texname.empty()) {
+      m.diffuseTexturePath = (baseDir / mat.diffuse_texname).string();
+    }
+    m.diffuseColor = glm::vec3(mat.diffuse[0], mat.diffuse[1], mat.diffuse[2]);
+    if (!mat.displacement_texname.empty()) {
+      m.normalTexturePath = (baseDir / mat.displacement_texname).string();
+    }
+    sceneMaterials.push_back(m);
+  }
 
   std::unordered_map<VertexKey, u32, VertexKeyHash> unique;
   unique.reserve(vertexCount);
@@ -206,11 +222,7 @@ ModelLoadResult buildFromParsed(const tinyobj::attrib_t& attrib,
       out.firstIndex = static_cast<u32>(indexBase + localFirst);
       out.indexCount = static_cast<u32>(indices.size() - localFirst);
       if (materialId >= 0 && static_cast<std::size_t>(materialId) < materials.size()) {
-        const tinyobj::material_t& mat = materials[static_cast<std::size_t>(materialId)];
-        if (!mat.diffuse_texname.empty()) {
-          out.diffuseTexturePath = (baseDir / mat.diffuse_texname).string();
-        }
-        out.diffuseColor = glm::vec3(mat.diffuse[0], mat.diffuse[1], mat.diffuse[2]);
+        out.materialIndex = static_cast<u32>(materialBase + static_cast<std::size_t>(materialId));
       }
       meshes.push_back(out);
     }
@@ -224,6 +236,7 @@ ModelLoadResult buildFromParsed(const tinyobj::attrib_t& attrib,
   scene.vertices.insert(scene.vertices.end(), vertices.begin(), vertices.end());
   scene.indices.insert(scene.indices.end(), indices.begin(), indices.end());
   scene.meshes.insert(scene.meshes.end(), meshes.begin(), meshes.end());
+  scene.materials.insert(scene.materials.end(), sceneMaterials.begin(), sceneMaterials.end());
 
   result.ok          = true;
   result.meshCount   = static_cast<u32>(meshes.size());

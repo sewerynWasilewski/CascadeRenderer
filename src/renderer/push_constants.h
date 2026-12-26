@@ -10,10 +10,11 @@
 struct ObjectData {
   glm::mat4 mvp;
   glm::mat4 model;
-  u32       textureIndex; // Mesh::kNoTexture = no material texture, use diffuseColor as-is
-  float     _pad0[3];     // GLSL aligns vec3 to 16 bytes in std430, same as a UBO
+  u32       textureIndex;       // Material::kNoTexture = no material texture, use diffuseColor as-is
+  u32       normalTextureIndex; // Material::kNoTexture = no normal map, shade with the vertex normal
+  float     _pad0[2];           // GLSL aligns vec3 to 16 bytes in std430, same as a UBO
   glm::vec3 diffuseColor;
-  float     _pad1;        // pads sizeof() to the 16-byte array stride GLSL will assume
+  float     _pad1;              // pads sizeof() to the 16-byte array stride GLSL will assume
 };
 
 struct ShadowPC {
@@ -73,6 +74,7 @@ static_assert(sizeof(ObjectData) == 160);
 static_assert(offsetof(ObjectData, mvp) == 0);
 static_assert(offsetof(ObjectData, model) == 64);
 static_assert(offsetof(ObjectData, textureIndex) == 128);
+static_assert(offsetof(ObjectData, normalTextureIndex) == 132);
 static_assert(offsetof(ObjectData, diffuseColor) == 144);
 
 static_assert(std::is_standard_layout_v<ShadowPC>);

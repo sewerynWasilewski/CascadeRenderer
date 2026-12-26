@@ -254,13 +254,17 @@ void freePerFrameSets(IRHIBackend* backend, const std::vector<void*>& sets) {
   for (void* set : sets) backend->freeDescriptorSet(set);
 }
 
-// Loads each mesh's diffuse texture (if any) and stores the resulting GPU array index on the
-// mesh, so the draw loop never has to re-resolve diffuseTexturePath -> index itself.
-void resolveMeshTextures(IRHIBackend* backend, TextureRegistry& textures, Scene& scene) {
-  for (Mesh& mesh : scene.meshes) {
-    mesh.textureIndex = mesh.diffuseTexturePath.empty()
-      ? Mesh::kNoTexture
-      : textures.loadTexture(backend, mesh.diffuseTexturePath);
+// Loads each material's textures (if any) and stores the resulting GPU array indices on the
+// material, so the draw loop never has to re-resolve a texture path -> index itself. One
+// resolution per Material, not per Mesh - meshes sharing a material share the result.
+void resolveMaterialTextures(IRHIBackend* backend, TextureRegistry& textures, Scene& scene) {
+  for (Material& mat : scene.materials) {
+    mat.textureIndex = mat.diffuseTexturePath.empty()
+      ? Material::kNoTexture
+      : textures.loadTexture(backend, mat.diffuseTexturePath);
+    mat.normalTextureIndex = mat.normalTexturePath.empty()
+      ? Material::kNoTexture
+      : textures.loadTexture(backend, mat.normalTexturePath);
   }
 }
 
@@ -385,13 +389,13 @@ int main(int argc, char** argv) {
     ModelRegistry registry;
     TextureRegistry textureRegistry;
     if (modelPath) {
-      resolveMeshTextures(backend, textureRegistry, initialModel);
+      resolveMaterialTextures(backend, textureRegistry, initialModel);
       const ModelHandle handle = registry.add(backend, modelPath, std::move(initialModel));
       world.instances.push_back(ModelInstance{ handle, glm::mat4(1.0f), false });
       frameCamera(world, registry);
     } else {
       Scene cube = makeCubeScene();
-      resolveMeshTextures(backend, textureRegistry, cube);
+      resolveMaterialTextures(backend, textureRegistry, cube);
       const ModelHandle handle = registry.add(backend, "", std::move(cube));
       world.instances.push_back(ModelInstance{ handle, glm::mat4(1.0f), true });
     }
@@ -896,10 +900,18 @@ int main(int argc, char** argv) {
             for (const Mesh& mesh : asset->submeshes) {
               const glm::mat4 model = instance.transform * mesh.transform;
               ObjectData obj{};
-              obj.mvp          = viewProjection * model;
-              obj.model        = model;
-              obj.textureIndex = mesh.textureIndex;
-              obj.diffuseColor = mesh.diffuseColor;
+              obj.mvp   = viewProjection * model;
+              obj.model = model;
+              if (mesh.materialIndex != Mesh::kNoMaterial) {
+                const Material& mat    = asset->materials[mesh.materialIndex];
+                obj.textureIndex       = mat.textureIndex;
+                obj.normalTextureIndex = mat.normalTextureIndex;
+                obj.diffuseColor       = mat.diffuseColor;
+              } else {
+                obj.textureIndex       = Material::kNoTexture;
+                obj.normalTextureIndex = Material::kNoTexture;
+                obj.diffuseColor       = glm::vec3(1.0f);
+              }
               objectData.push_back(obj);
               gbufferDraws.push_back({asset->vertexBuffer, asset->indexBuffer, mesh.firstIndex, mesh.indexCount});
             }
@@ -1155,7 +1167,7 @@ int main(int argc, char** argv) {
           world.camera.setRotation(-90.0f, 0.0f);
 
           Scene cube = makeCubeScene();
-          resolveMeshTextures(backend, textureRegistry, cube);
+          resolveMaterialTextures(backend, textureRegistry, cube);
           const ModelHandle handle = registry.add(backend, "", std::move(cube));
           world.instances.push_back(ModelInstance{ handle, glm::mat4(1.0f), true });
 
@@ -1168,7 +1180,7 @@ int main(int argc, char** argv) {
             loadError = r.error;
           } else {
             printSceneStats(modelPathInput, loaded);
-            resolveMeshTextures(backend, textureRegistry, loaded);
+            resolveMaterialTextures(backend, textureRegistry, loaded);
             for (void* set : gbufferSets) textureRegistry.writeDescriptors(backend, set);
             const ModelHandle handle = registry.add(backend, modelPathInput, std::move(loaded));
             world.instances.push_back(ModelInstance{ handle, glm::mat4(1.0f), false });
@@ -1182,8 +1194,6 @@ int main(int argc, char** argv) {
         cubeRequested = false;
       }
     }
-
-    rg.dumpJSON("graph.json");
 
     // Resources below are destroyed directly, not through the render graph's own
     // frame-in-flight-aware release path - wait for any still-pending command buffer
