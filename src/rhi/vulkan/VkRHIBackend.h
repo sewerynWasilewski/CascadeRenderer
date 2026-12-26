@@ -49,6 +49,8 @@ public:
   void popDebugLabel(void* cmdBuf) override;
   void* createSampler(const RHISamplerDesc& desc) override;
   void  destroySampler(void* handle) override;
+  void  uploadImageData(void* imageHandle, u32 width, u32 height,
+                         const void* pixels, u64 dataSize) override;
 
   void* createPipeline(const RHIPipelineDesc& desc) override;
   void* createComputePipeline(const RHIComputePipelineDesc& desc) override;
@@ -67,6 +69,8 @@ public:
   void endFrame() override;
   void waitIdle() override { vkDeviceWaitIdle(mDevice); }
   void createSwapChain(void* nativeSurface, u32 framebufferWidth, u32 framebufferHeight) override;
+
+  u32   getMaxSamplerArrayCount() const override { return mMaxSamplerArrayCount; }
 
   void* createDescriptorSetLayout(const RHIDescriptorBinding* bindings, u32 bindingCount) override;
   void  destroyDescriptorSetLayout(void* layoutHandle) override;
@@ -135,6 +139,10 @@ private:
   bool m_InRendering = false; // true between vkCmdBeginRendering and vkCmdEndRendering - passes with no color attachment skip both
   VkDescriptorPool m_DescriptorPool = VK_NULL_HANDLE;
   std::vector<VkDescriptorSetLayout> m_DescriptorSetLayouts;
+
+  // Detected once in pickPhysicalDevice() - see notes.md.
+  bool mSupportsUpdateAfterBindSamplers = false;
+  u32  mMaxSamplerArrayCount = 1;
 
   VkRHINativeHandles mNativeHandles{};
   VkRHIAllocator mAllocator;

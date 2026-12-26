@@ -453,8 +453,7 @@ void VkRHIBackend::pickPhysicalDevice() {
     if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
       mPhysicalDevice = device;
       mGraphicsQueueFamily = queueFamily;
-      std::cout << "[VkRHIBackend] Selected GPU (Discrete): " << props.deviceName << "\n";
-      return;
+      break;
     }
     if (mPhysicalDevice == VK_NULL_HANDLE) {
       mPhysicalDevice = device;
@@ -468,7 +467,40 @@ void VkRHIBackend::pickPhysicalDevice() {
 
   VkPhysicalDeviceProperties props;
   vkGetPhysicalDeviceProperties(mPhysicalDevice, &props);
-  std::cout << "[VkRHIBackend] Selected GPU: " << props.deviceName << "\n";
+  std::cout << "[VkRHIBackend] Selected GPU" << (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? " (Discrete): " : ": ") << props.deviceName << "\n";
+
+  // Large (update-after-bind) or small classic sampler array limit.
+  VkPhysicalDeviceVulkan12Features supported12Features{};
+  supported12Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+  VkPhysicalDeviceFeatures2 supportedFeatures2{};
+  supportedFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+  supportedFeatures2.pNext = &supported12Features;
+  vkGetPhysicalDeviceFeatures2(mPhysicalDevice, &supportedFeatures2);
+
+  // Required for textures[pc.textureIndex]'s dynamic index - core 1.0, essentially universal.
+  if (supportedFeatures2.features.shaderSampledImageArrayDynamicIndexing != VK_TRUE) {
+    throw std::runtime_error("Device does not support shaderSampledImageArrayDynamicIndexing.");
+  }
+  mSupportsUpdateAfterBindSamplers = supported12Features.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE;
+
+  if (mSupportsUpdateAfterBindSamplers) {
+    VkPhysicalDeviceDescriptorIndexingProperties descIndexingProps{};
+    descIndexingProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
+    VkPhysicalDeviceProperties2 props2{};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props2.pNext = &descIndexingProps;
+    vkGetPhysicalDeviceProperties2(mPhysicalDevice, &props2);
+    mMaxSamplerArrayCount = std::min({
+      descIndexingProps.maxPerStageDescriptorUpdateAfterBindSamplers,
+      descIndexingProps.maxDescriptorSetUpdateAfterBindSamplers,
+      4096u, // sane application ceiling, regardless of how large the device reports
+    });
+  } else {
+    mMaxSamplerArrayCount = std::min(props.limits.maxPerStageDescriptorSamplers, props.limits.maxDescriptorSetSamplers);
+  }
+  std::cout << "[VkRHIBackend] Sampler array support: "
+            << (mSupportsUpdateAfterBindSamplers ? "update-after-bind" : "classic (no update-after-bind)")
+            << ", max count = " << mMaxSamplerArrayCount << "\n";
 }
 
 
@@ -485,6 +517,12 @@ void VkRHIBackend::createLogicalDevice() {
   features13.synchronization2 = VK_TRUE;
   features13.dynamicRendering = VK_TRUE;
 
+  // Only requested if pickPhysicalDevice() already confirmed support.
+  VkPhysicalDeviceVulkan12Features features12{};
+  features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+  features12.descriptorBindingSampledImageUpdateAfterBind = mSupportsUpdateAfterBindSamplers ? VK_TRUE : VK_FALSE;
+  features12.pNext = &features13;
+
   std::vector<const char*> deviceExtensions = {
     VK_KHR_SWAPCHAIN_EXTENSION_NAME
   };
@@ -498,7 +536,9 @@ void VkRHIBackend::createLogicalDevice() {
 
   VkPhysicalDeviceFeatures2 deviceFeatures2{};
   deviceFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-  deviceFeatures2.pNext = &features13;
+  deviceFeatures2.pNext = &features12;
+  // Already confirmed supported in pickPhysicalDevice() (throws otherwise).
+  deviceFeatures2.features.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
 
   VkDeviceCreateInfo createInfo{};
   createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -1460,6 +1500,90 @@ void VkRHIBackend::destroySampler(void* handle) {
   }
 }
 
+void VkRHIBackend::uploadImageData(void* imageHandle, u32 width, u32 height, const void* pixels, u64 dataSize) {
+  auto* img = static_cast<VkRHIImage*>(imageHandle);
+
+  // Staging buffer: CPU-visible, holds the decoded pixels only until the copy below reads
+  // from it - torn down at the end of this call, never kept around past one upload.
+  void* stagingBuffer = createBuffer(RHIBufferDesc{.size = dataSize, .usage = RHI_USAGE_TRANSFER_SRC});
+  const RHIMemoryRequirements memReq = getMemoryRequirements(stagingBuffer, RHI_RESOURCE_BUFFER);
+  RHIMemoryBlock memBlck = allocatePool(memReq.size, RHI_MEMORY_CPU_TO_GPU);
+  bindMemory(stagingBuffer, RHI_RESOURCE_BUFFER, memBlck, 0);
+
+  void* mapped = map(memBlck);
+  std::memcpy(mapped, pixels, dataSize);
+  unmap(memBlck);
+
+  VkCommandBufferAllocateInfo allocInfo{};
+  allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  allocInfo.commandPool = m_CommandPool;
+  allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  allocInfo.commandBufferCount = 1;
+
+  VkCommandBuffer cmd = VK_NULL_HANDLE;
+  if (vkAllocateCommandBuffers(mDevice, &allocInfo, &cmd) != VK_SUCCESS) {
+    throw std::runtime_error("uploadImageData: failed to allocate command buffer.");
+  }
+
+  VkCommandBufferBeginInfo beginInfo{};
+  beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+  beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+
+  if (vkBeginCommandBuffer(cmd, &beginInfo) != VK_SUCCESS) {
+    throw std::runtime_error("Failed to begin recording command buffer.");
+  }
+
+  emitBarrier(RHIBarrierInfo{ .handle = imageHandle,
+    .resource_kind = RHI_RESOURCE_TEXTURE,
+    .before_usage = RHI_USAGE_NONE,
+    .after_usage = RHI_USAGE_TRANSFER_DST,
+    .kind = RHI_BARRIER_TRANSITION,
+    .src_queue = RHI_QUEUE_IGNORED,
+    .dst_queue = RHI_QUEUE_IGNORED,}, cmd);
+
+  VkBufferImageCopy region{};
+  region.bufferOffset = 0;
+  region.bufferRowLength = 0;
+  region.bufferImageHeight = 0;
+  region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  region.imageSubresource.mipLevel = 0;
+  region.imageSubresource.baseArrayLayer = 0;
+  region.imageSubresource.layerCount = 1;
+  region.imageOffset = {0, 0, 0};
+  region.imageExtent = {width, height, 1};
+
+  vkCmdCopyBufferToImage(cmd, static_cast<VkBuffer>(stagingBuffer), img->image,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+  emitBarrier(RHIBarrierInfo{ .handle = imageHandle,
+    .resource_kind = RHI_RESOURCE_TEXTURE,
+    .before_usage = RHI_USAGE_TRANSFER_DST,
+    .after_usage = RHI_USAGE_SAMPLED_TEXTURE,
+    .kind = RHI_BARRIER_TRANSITION,
+    .src_queue = RHI_QUEUE_IGNORED,
+    .dst_queue = RHI_QUEUE_IGNORED,}, cmd);
+
+  if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+    throw std::runtime_error("uploadImageData: failed to end command buffer.");
+  }
+
+  VkSubmitInfo submitInfo{};
+  submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  submitInfo.commandBufferCount = 1;
+  submitInfo.pCommandBuffers = &cmd;
+
+  // One-off submit, waited out synchronously - this only ever runs during asset loading,
+  // never on the per-frame command buffer, so stalling the queue here costs nothing.
+  if (vkQueueSubmit(mGraphicsQueue, 1, &submitInfo, VK_NULL_HANDLE) != VK_SUCCESS) {
+    throw std::runtime_error("uploadImageData: failed to submit upload command buffer.");
+  }
+  vkQueueWaitIdle(mGraphicsQueue);
+
+  vkFreeCommandBuffers(mDevice, m_CommandPool, 1, &cmd);
+  destroyBuffer(stagingBuffer);
+  freePool(memBlck);
+}
+
 void* VkRHIBackend::createDescriptorSetLayout(const RHIDescriptorBinding* bindings, u32 bindingCount) {
   std::vector<VkDescriptorSetLayoutBinding> vkBindings;
   vkBindings.reserve(bindingCount);
@@ -1473,10 +1597,29 @@ void* VkRHIBackend::createDescriptorSetLayout(const RHIDescriptorBinding* bindin
     vkBindings.push_back(b);
   }
 
+  // Only COMBINED_IMAGE_SAMPLER bindings get the flag - other types need their own matching
+  // feature, which we don't enable, and applying it anyway is a validation error.
+  std::vector<VkDescriptorBindingFlags> bindingFlags(bindingCount, 0);
+  if (mSupportsUpdateAfterBindSamplers) {
+    for (u32 i = 0; i < bindingCount; ++i) {
+      if (bindings[i].type == RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER) {
+        bindingFlags[i] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+      }
+    }
+  }
+  VkDescriptorSetLayoutBindingFlagsCreateInfo bindingFlagsInfo{};
+  bindingFlagsInfo.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+  bindingFlagsInfo.bindingCount = static_cast<u32>(bindingFlags.size());
+  bindingFlagsInfo.pBindingFlags = bindingFlags.empty() ? nullptr : bindingFlags.data();
+
   VkDescriptorSetLayoutCreateInfo info{};
   info.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
   info.bindingCount = static_cast<u32>(vkBindings.size());
   info.pBindings    = vkBindings.empty() ? nullptr : vkBindings.data();
+  info.pNext        = &bindingFlagsInfo;
+  if (mSupportsUpdateAfterBindSamplers) {
+    info.flags |= VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+  }
 
   VkDescriptorSetLayout layout = VK_NULL_HANDLE;
   if (vkCreateDescriptorSetLayout(mDevice, &info, nullptr, &layout) != VK_SUCCESS) {
@@ -1503,13 +1646,17 @@ void* VkRHIBackend::allocateDescriptorSet(void* layoutHandle) {
 
   if (m_DescriptorPool == VK_NULL_HANDLE) {
     VkDescriptorPoolSize poolSizes[3]{};
-    poolSizes[0] = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 512 };
+    // +64 covers every other combined-image-sampler binding (gbuffer/shadow/lighting/bloom/present).
+    poolSizes[0] = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, mMaxSamplerArrayCount + 64 };
     poolSizes[1] = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 128 };
     poolSizes[2] = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 128 };
 
     VkDescriptorPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    if (mSupportsUpdateAfterBindSamplers) {
+      poolInfo.flags |= VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+    }
     poolInfo.maxSets = 256;
     poolInfo.poolSizeCount = 3;
     poolInfo.pPoolSizes = poolSizes;
@@ -1558,7 +1705,7 @@ void VkRHIBackend::updateDescriptorSet(void* setHandle, const RHIDescriptorWrite
     out.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     out.dstSet = set;
     out.dstBinding = w.binding;
-    out.dstArrayElement = 0;
+    out.dstArrayElement = w.arrayElement;
     out.descriptorCount = 1;
     out.descriptorType = toVkDescriptorType(w.type);
 

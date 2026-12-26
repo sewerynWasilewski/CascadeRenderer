@@ -48,6 +48,9 @@ struct IRHIBackend {
   virtual void* createSampler(const RHISamplerDesc& desc) = 0;
   virtual void  destroySampler(void* handle) = 0;
 
+  // One-time CPU->GPU image upload for asset loading (e.g. textures decoded by stb_image):
+  virtual void  uploadImageData(void* imageHandle, u32 width, u32 height, const void* pixels, u64 dataSize) = 0;
+
   // Pipeline and draw-call recording - void*/enum based, no concrete graphics API leaks upward.
   virtual void* createPipeline(const RHIPipelineDesc& desc) = 0;
   // destroyPipeline/bindPipeline/pushConstants are shared with compute pipelines below -
@@ -83,6 +86,9 @@ struct IRHIBackend {
   virtual u32 getCurrentFrameIndex() const = 0;
   virtual u32 getMaxFramesInFlight() const = 0;
   
+  // Largest array a COMBINED_IMAGE_SAMPLER binding can hold on this device.
+  virtual u32 getMaxSamplerArrayCount() const = 0;
+
   virtual void* createDescriptorSetLayout(const RHIDescriptorBinding* bindings, u32 bindingCount) = 0;
   virtual void  destroyDescriptorSetLayout(void* layoutHandle) = 0;
 

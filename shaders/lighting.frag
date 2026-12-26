@@ -91,7 +91,7 @@ void main() {
   float depth = texture(gbufferDepth, inUv).r;
 
   if (depth >= 1.0) {
-    outHdr = vec4(pc.ambient.rgb, 1.0);
+    outHdr = vec4(0.0, 0.0, 0.0, 1.0);
     return;
   }
 
