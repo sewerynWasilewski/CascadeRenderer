@@ -1,10 +1,14 @@
 #include "renderer.h"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
+#include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
+#include "frame_constants.h"
 #include "model_loader.h"
 #include "push_constants.h"
 
@@ -72,6 +76,20 @@ Scene makeCubeScene() {
   return scene;
 }
 
+float maxBasisVectorLength(const glm::mat4& m) {
+  const float lx = glm::length(glm::vec3(m[0]));
+  const float ly = glm::length(glm::vec3(m[1]));
+  const float lz = glm::length(glm::vec3(m[2]));
+  return std::max({ lx, ly, lz });
+}
+
+RHIRect atlasRectToRHIRect(u32 atlasSizePx, const AtlasRect& r) {
+  return RHIRect{
+    static_cast<u32>(r.u * atlasSizePx), static_cast<u32>(r.v * atlasSizePx),
+    static_cast<u32>(r.uSize * atlasSizePx), static_cast<u32>(r.vSize * atlasSizePx),
+  };
+}
+
 } // namespace
 
 Renderer::~Renderer() {
@@ -96,6 +114,7 @@ void Renderer::init(RHIBackendType type, const RendererDesc& desc) {
   mBackend      = mOwnedBackend.get();
   mDesc         = desc;
   mGraph.setBackend(mBackend);
+  mGraph.setProfilingEnabled(true);
   createResources();
 }
 
@@ -106,15 +125,18 @@ void Renderer::init(IRHIBackend* backend, const RendererDesc& desc) {
   mBackend = backend;
   mDesc    = desc;
   mGraph.setBackend(mBackend);
+  mGraph.setProfilingEnabled(true);
   createResources();
 }
 
 void Renderer::createSwapChain(void* nativeSurface, u32 framebufferWidth, u32 framebufferHeight) {
+  mWidth  = framebufferWidth;
+  mHeight = framebufferHeight;
   mBackend->createSwapChain(nativeSurface, framebufferWidth, framebufferHeight);
 }
 
 void Renderer::beginFrame() { mBackend->beginFrame(); }
-void Renderer::endFrame()   { mBackend->endFrame(); }
+void Renderer::endFrame()   { mGraph.reset(); mBackend->endFrame(); }
 
 ModelHandle Renderer::loadModel(const std::string& path, std::string* error) {
   Scene scene;
@@ -199,6 +221,436 @@ void Renderer::processPendingModelChanges() {
     mModels.addWithHandle(mBackend, pending.handle, pending.sourcePath, std::move(pending.geometry));
   }
   mPendingModelAdds.clear();
+}
+
+void Renderer::uploadGrowable(GrowableBuffer& buf, const void* data, u32 size) {
+  if (buf.slots.empty()) buf.slots.resize(mBackend->getMaxFramesInFlight());
+  GrowableBuffer::Slot& slot = buf.slots[mBackend->getCurrentFrameIndex()];
+
+  const u32 required = std::max(size, 1u);
+  if (required > slot.capacity) {
+    const u32 newCapacity = std::max(required, slot.capacity * 2);
+    if (slot.handle) mBackend->destroyBuffer(slot.handle);
+    if (slot.capacity > 0) mBackend->freePool(slot.block);
+    slot.handle = mBackend->createBuffer(RHIBufferDesc{ newCapacity, RHI_USAGE_STORAGE_BUFFER });
+    const RHIMemoryRequirements req = mBackend->getMemoryRequirements(slot.handle, RHI_RESOURCE_BUFFER);
+    slot.block = mBackend->allocatePool(req.size, RHI_MEMORY_CPU_TO_GPU);
+    mBackend->bindMemory(slot.handle, RHI_RESOURCE_BUFFER, slot.block, 0);
+    slot.capacity = newCapacity;
+  }
+
+  if (size > 0) {
+    void* mapped = mBackend->map(slot.block);
+    std::memcpy(mapped, data, size);
+    mBackend->unmap(slot.block);
+  }
+
+  buf.handle = slot.handle;
+  buf.capacity = slot.capacity;
+}
+
+void Renderer::destroyGrowable(GrowableBuffer& buf) {
+  if (mBackend) {
+    for (GrowableBuffer::Slot& slot : buf.slots) {
+      if (slot.handle) mBackend->destroyBuffer(slot.handle);
+      if (slot.capacity > 0) mBackend->freePool(slot.block);
+    }
+  }
+  buf.slots.clear();
+  buf.handle = nullptr;
+  buf.capacity = 0;
+}
+
+void Renderer::renderFrame(const World& world) {
+  assert(mBackend);
+  RenderGraph& rg = mGraph;
+  IRHIBackend* backend = mBackend;
+
+  rg.reset();
+  processPendingModelChanges();
+
+  u32 fbWidth = 0, fbHeight = 0;
+  backend->getSwapchainExtent(fbWidth, fbHeight);
+  if (fbWidth == 0 || fbHeight == 0) { fbWidth = mWidth; fbHeight = mHeight; }
+
+  const u32 kTileSizePx       = mDesc.tileSizePx;
+  const u32 kMaxLightsPerTile = mDesc.maxLightsPerTile;
+  const i32 debugViewMode     = mDesc.debugViewMode;
+
+  void* cmdBuf = backend->getCurrentCommandBuffer();
+
+  RGResourceHandle backbuffer = rg.importImage("backbuffer", RHI_MEMORY_GPU_ONLY,
+    RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1, RHI_FORMAT_BGRA8_SRGB},
+    backend->getCurrentSwapchainImage(), RHI_USAGE_COLOR_ATTACHMENT);
+
+  RGResourceHandle gAlbedo = rg.createImage("gAlbedo", RHI_MEMORY_GPU_ONLY,
+    RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1,
+                   RHI_FORMAT_RGBA8_UNORM, RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+  RGResourceHandle gNormal = rg.createImage("gNormal", RHI_MEMORY_GPU_ONLY,
+    RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1,
+                   RHI_FORMAT_RGBA16_FLOAT, RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+  RGResourceHandle gDepth = rg.createImage("gDepth", RHI_MEMORY_GPU_ONLY,
+    RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1,
+                   RHI_FORMAT_D32_FLOAT, RHI_USAGE_DEPTH_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+  RGResourceHandle hdrColor = rg.createImage("hdrColor", RHI_MEMORY_GPU_ONLY,
+    RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1,
+                   RHI_FORMAT_RGBA16_FLOAT, RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+
+  const u32 halfWidth  = std::max<u32>(static_cast<u32>(fbWidth)  / 2, 1);
+  const u32 halfHeight = std::max<u32>(static_cast<u32>(fbHeight) / 2, 1);
+  RGResourceHandle bloomBright = rg.createImage("bloomBright", RHI_MEMORY_GPU_ONLY,
+    RHITextureDesc{halfWidth, halfHeight, 1, 1, 1,
+                   RHI_FORMAT_RGBA16_FLOAT, RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+  RGResourceHandle bloomBlur = rg.createImage("bloomBlur", RHI_MEMORY_GPU_ONLY,
+    RHITextureDesc{halfWidth, halfHeight, 1, 1, 1,
+                   RHI_FORMAT_RGBA16_FLOAT, RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+  RGResourceHandle hdrFinal = rg.createImage("hdrFinal", RHI_MEMORY_GPU_ONLY,
+    RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1,
+                   RHI_FORMAT_RGBA16_FLOAT, RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+
+  mLights.upload(backend);
+
+  const u32 tilesX    = (static_cast<u32>(fbWidth)  + kTileSizePx - 1) / kTileSizePx;
+  const u32 tilesY    = (static_cast<u32>(fbHeight) + kTileSizePx - 1) / kTileSizePx;
+  const u32 tileCount = tilesX * tilesY;
+
+  RGResourceHandle lightsBuf = rg.importBuffer("lights", RHI_MEMORY_CPU_TO_GPU,
+    RHIBufferDesc{mLights.bufferSize(), RHI_USAGE_STORAGE_BUFFER}, mLights.buffer());
+  RGResourceHandle lightCounts = rg.createBuffer("lightCounts", RHI_MEMORY_GPU_ONLY,
+    RHIBufferDesc{tileCount * sizeof(u32), RHI_USAGE_STORAGE_BUFFER});
+  RGResourceHandle lightIndices = rg.createBuffer("lightIndices", RHI_MEMORY_GPU_ONLY,
+    RHIBufferDesc{tileCount * kMaxLightsPerTile * sizeof(u32), RHI_USAGE_STORAGE_BUFFER});
+
+  rg.addPass("LightCull", RG_PASS_COMPUTE | RG_PASS_NEVER_CULL,
+    [&](RenderGraph::PassBuilder& b) {
+      lightsBuf    = b.read(lightsBuf, RHI_USAGE_STORAGE_BUFFER);
+      lightCounts  = b.write(lightCounts, RHI_USAGE_STORAGE_BUFFER);
+      lightIndices = b.write(lightIndices, RHI_USAGE_STORAGE_BUFFER);
+    },
+    [&](RGResources& res, void* cmd) {
+      void* cullSet = mCullSets[backend->getCurrentFrameIndex()];
+      RHIDescriptorWrite writes[3] = {
+        { 0, RHI_DESCRIPTOR_STORAGE_BUFFER, nullptr, nullptr, res.get(lightsBuf),    0, mLights.bufferSize() },
+        { 1, RHI_DESCRIPTOR_STORAGE_BUFFER, nullptr, nullptr, res.get(lightCounts),  0, tileCount * sizeof(u32) },
+        { 2, RHI_DESCRIPTOR_STORAGE_BUFFER, nullptr, nullptr, res.get(lightIndices), 0, tileCount * kMaxLightsPerTile * sizeof(u32) },
+      };
+      backend->updateDescriptorSet(cullSet, writes, 3);
+
+      backend->bindPipeline(cmd, mCullPipeline);
+      backend->bindDescriptorSet(cmd, mCullPipeline, 0, cullSet);
+
+      LightCullPC pc{};
+      pc.invViewProj     = glm::inverse(world.camera.viewProjection());
+      pc.cameraPosition  = glm::vec4(world.camera.position(), 1.0f);
+      pc.tileGrid        = glm::uvec4(tilesX, tilesY, kTileSizePx, kMaxLightsPerTile);
+      pc.screenAndLights = glm::uvec4(static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), mLights.count(), 0u);
+      backend->pushConstants(cmd, mCullPipeline, RHI_SHADER_STAGE_COMPUTE, 0, sizeof(pc), &pc);
+
+      const u32 groupsX = (tilesX + 7) / 8;
+      const u32 groupsY = (tilesY + 7) / 8;
+      backend->dispatch(cmd, groupsX, groupsY, 1);
+    }
+  );
+
+  struct ShadowCastTask {
+    glm::mat4 viewProj;
+    RHIRect   rect;
+  };
+
+  auto drawShadowTasks = [&](void* cmd, const std::vector<ShadowCastTask>& tasks) {
+    backend->bindPipeline(cmd, mShadowPipeline);
+
+    for (const ShadowCastTask& task : tasks) {
+      backend->setViewport(cmd, task.rect);
+      const Frustum frustum = extractFrustum(task.viewProj);
+
+      for (const ModelInstance& instance : world.instances) {
+        const ModelAsset* asset = mModels.find(instance.handle);
+        if (!asset) continue;
+
+        const glm::vec3 worldCenter = glm::vec3(instance.transform * glm::vec4(asset->bounds.center, 1.0f));
+        const float     worldRadius = asset->bounds.radius * maxBasisVectorLength(instance.transform);
+        if (!frustumContainsSphere(frustum, worldCenter, worldRadius)) continue;
+
+        backend->bindVertexBuffer(cmd, asset->vertexBuffer, 0);
+        backend->bindIndexBuffer(cmd, asset->indexBuffer, 0);
+
+        for (const Mesh& mesh : asset->submeshes) {
+          ShadowPC pc{ task.viewProj * (instance.transform * mesh.transform) };
+          backend->pushConstants(cmd, mShadowPipeline, RHI_SHADER_STAGE_VERTEX, 0, sizeof(pc), &pc);
+          backend->drawIndexed(cmd, mesh.indexCount, 1, mesh.firstIndex, 0, 0);
+        }
+      }
+    }
+  };
+
+  mShadowAtlas.reset();
+  std::vector<ShadowCastTask> shadowTasks;
+  shadowTasks.reserve(mShadowAtlas.capacity());
+  const u32 atlasSizePx = mShadowAtlas.textureSize();
+
+  std::vector<GPUShadowInfo> shadowInfos(mLights.lights().size());
+  for (GPUShadowInfo& info : shadowInfos) {
+    for (int face = 0; face < 6; ++face) {
+      info.viewProj[face]  = glm::mat4(1.0f);
+      info.atlasRect[face] = glm::vec4(0.0f);
+    }
+  }
+
+  size_t lightIdx = 0;
+  for (const Light& light : mLights.lights()) {
+    GPUShadowInfo& info = shadowInfos[lightIdx++];
+    if (light.type == LightType::Point) {
+      const std::array<glm::mat4, 6> faces = computePointLightViewProj(light);
+      for (u32 face = 0; face < 6; ++face) {
+        const std::optional<AtlasRect> rect = mShadowAtlas.allocate();
+        if (!rect) break;
+        info.viewProj[face]  = faces[face];
+        info.atlasRect[face] = glm::vec4(rect->u, rect->v, rect->uSize, rect->vSize);
+        shadowTasks.push_back({ faces[face], atlasRectToRHIRect(atlasSizePx, *rect) });
+      }
+    } else if (light.type == LightType::Spot) {
+      const std::optional<AtlasRect> rect = mShadowAtlas.allocate();
+      if (rect) {
+        info.viewProj[0]  = computeSpotLightViewProj(light);
+        info.atlasRect[0] = glm::vec4(rect->u, rect->v, rect->uSize, rect->vSize);
+        shadowTasks.push_back({ info.viewProj[0], atlasRectToRHIRect(atlasSizePx, *rect) });
+      }
+    }
+  }
+
+  uploadGrowable(mShadowInfoBuffer, shadowInfos.data(),
+                 static_cast<u32>(shadowInfos.size() * sizeof(GPUShadowInfo)));
+  RGResourceHandle shadowInfoBuf = rg.importBuffer("shadowInfo", RHI_MEMORY_CPU_TO_GPU,
+    RHIBufferDesc{mShadowInfoBuffer.capacity, RHI_USAGE_STORAGE_BUFFER}, mShadowInfoBuffer.handle);
+
+  RGResourceHandle shadowAtlasTex = rg.createImage("shadowAtlasTex", RHI_MEMORY_GPU_ONLY,
+    RHITextureDesc{atlasSizePx, atlasSizePx, 1, 1, 1,
+                   RHI_FORMAT_D32_FLOAT, RHI_USAGE_DEPTH_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+
+  rg.addPass("ShadowAtlas", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+    [&](RenderGraph::PassBuilder& b) {
+      shadowAtlasTex = b.write(shadowAtlasTex, RHI_USAGE_DEPTH_ATTACHMENT);
+    },
+    [&](RGResources&, void* cmd) {
+      drawShadowTasks(cmd, shadowTasks);
+    }
+  );
+
+  mCascadeAtlas.reset();
+  const std::array<float, kNumCascades + 1> cascadeSplits =
+    computeCascadeSplits(world.camera.nearPlane(), world.camera.farPlane(), mDesc.cascadeSplitLambda);
+
+  GPUCascadeData cascadeData{};
+  std::vector<ShadowCastTask> cascadeTasks;
+  cascadeTasks.reserve(kNumCascades);
+
+  const u32 cascadeAtlasSizePx = mCascadeAtlas.textureSize();
+  for (u32 cascade = 0; cascade < kNumCascades; ++cascade) {
+    const SceneBounds cascadeBounds = computeCascadeBounds(
+      world.camera, cascadeSplits[cascade], cascadeSplits[cascade + 1],
+      world.sun, mCascadeAtlas.tileSize());
+    const glm::mat4 cascadeViewProj = computeDirectionalLightViewProj(world.sun, cascadeBounds);
+    const std::optional<AtlasRect> rect = mCascadeAtlas.allocate();
+    if (!rect) break;
+
+    cascadeData.viewProj[cascade]    = cascadeViewProj;
+    cascadeData.atlasRect[cascade]   = glm::vec4(rect->u, rect->v, rect->uSize, rect->vSize);
+    cascadeData.splitDepths[cascade] = cascadeSplits[cascade + 1];
+
+    cascadeTasks.push_back({ cascadeViewProj, atlasRectToRHIRect(cascadeAtlasSizePx, *rect) });
+  }
+
+  uploadGrowable(mCascadeDataBuffer, &cascadeData, sizeof(GPUCascadeData));
+  RGResourceHandle cascadeDataBuf = rg.importBuffer("cascadeData", RHI_MEMORY_CPU_TO_GPU,
+    RHIBufferDesc{mCascadeDataBuffer.capacity, RHI_USAGE_STORAGE_BUFFER}, mCascadeDataBuffer.handle);
+
+  RGResourceHandle shadowCascadeTex = rg.createImage("shadowCascadeTex", RHI_MEMORY_GPU_ONLY,
+    RHITextureDesc{cascadeAtlasSizePx, cascadeAtlasSizePx, 1, 1, 1,
+                   RHI_FORMAT_D32_FLOAT, RHI_USAGE_DEPTH_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+
+  rg.addPass("ShadowCascades", RG_PASS_RASTER,
+    [&](RenderGraph::PassBuilder& b) {
+      shadowCascadeTex = b.write(shadowCascadeTex, RHI_USAGE_DEPTH_ATTACHMENT);
+    },
+    [&](RGResources&, void* cmd) {
+      drawShadowTasks(cmd, cascadeTasks);
+    }
+  );
+
+  rg.addPass("GBuffer", RG_PASS_RASTER,
+    [&](RenderGraph::PassBuilder& b) {
+      gAlbedo = b.write(gAlbedo, RHI_USAGE_COLOR_ATTACHMENT);
+      gNormal = b.write(gNormal, RHI_USAGE_COLOR_ATTACHMENT);
+      gDepth  = b.write(gDepth,  RHI_USAGE_DEPTH_ATTACHMENT);
+    },
+    [&](RGResources&, void* cmd) {
+      backend->bindPipeline(cmd, mGbufferPipeline);
+
+      const glm::mat4 viewProjection = world.camera.viewProjection();
+      const Frustum   frustum        = extractFrustum(viewProjection);
+
+      for (const ModelInstance& instance : world.instances) {
+        const ModelAsset* asset = mModels.find(instance.handle);
+        if (!asset) continue;
+
+        const glm::vec3 worldCenter = glm::vec3(instance.transform * glm::vec4(asset->bounds.center, 1.0f));
+        const float     worldRadius = asset->bounds.radius * maxBasisVectorLength(instance.transform);
+        if (!frustumContainsSphere(frustum, worldCenter, worldRadius)) continue;
+
+        backend->bindVertexBuffer(cmd, asset->vertexBuffer, 0);
+        backend->bindIndexBuffer(cmd, asset->indexBuffer, 0);
+
+        for (const Mesh& mesh : asset->submeshes) {
+          const glm::mat4 model = instance.transform * mesh.transform;
+          GbufferPC pc{ viewProjection * model, model };
+          backend->pushConstants(cmd, mGbufferPipeline, RHI_SHADER_STAGE_VERTEX, 0, sizeof(pc), &pc);
+          backend->drawIndexed(cmd, mesh.indexCount, 1, mesh.firstIndex, 0, 0);
+        }
+      }
+    }
+  );
+
+  rg.addPass("Lighting", RG_PASS_RASTER,
+    [&](RenderGraph::PassBuilder& b) {
+      gAlbedo          = b.read(gAlbedo,          RHI_USAGE_SAMPLED_TEXTURE);
+      gNormal          = b.read(gNormal,          RHI_USAGE_SAMPLED_TEXTURE);
+      gDepth           = b.read(gDepth,           RHI_USAGE_SAMPLED_TEXTURE);
+      shadowCascadeTex = b.read(shadowCascadeTex, RHI_USAGE_SAMPLED_TEXTURE);
+      shadowAtlasTex   = b.read(shadowAtlasTex,   RHI_USAGE_SAMPLED_TEXTURE);
+      lightsBuf        = b.read(lightsBuf,        RHI_USAGE_STORAGE_BUFFER);
+      shadowInfoBuf    = b.read(shadowInfoBuf,    RHI_USAGE_STORAGE_BUFFER);
+      cascadeDataBuf   = b.read(cascadeDataBuf,   RHI_USAGE_STORAGE_BUFFER);
+      lightCounts      = b.read(lightCounts,      RHI_USAGE_STORAGE_BUFFER);
+      lightIndices     = b.read(lightIndices,     RHI_USAGE_STORAGE_BUFFER);
+      hdrColor         = b.write(hdrColor, RHI_USAGE_COLOR_ATTACHMENT);
+    },
+    [&](RGResources& res, void* cmd) {
+      void* lightingSet = mLightingSets[backend->getCurrentFrameIndex()];
+      RHIDescriptorWrite writes[10] = {
+        { 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gAlbedo),          mGbufferSampler, nullptr, 0, 0 },
+        { 1, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gNormal),          mGbufferSampler, nullptr, 0, 0 },
+        { 2, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gDepth),           mGbufferSampler, nullptr, 0, 0 },
+        { 3, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(shadowCascadeTex), mShadowSampler,  nullptr, 0, 0 },
+        { 4, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(shadowAtlasTex),   mShadowSampler,  nullptr, 0, 0 },
+        { 5, RHI_DESCRIPTOR_STORAGE_BUFFER, nullptr, nullptr, res.get(lightsBuf),      0, mLights.bufferSize() },
+        { 6, RHI_DESCRIPTOR_STORAGE_BUFFER, nullptr, nullptr, res.get(shadowInfoBuf),  0, mShadowInfoBuffer.capacity },
+        { 7, RHI_DESCRIPTOR_STORAGE_BUFFER, nullptr, nullptr, res.get(lightCounts),    0, tileCount * sizeof(u32) },
+        { 8, RHI_DESCRIPTOR_STORAGE_BUFFER, nullptr, nullptr, res.get(lightIndices),   0, tileCount * kMaxLightsPerTile * sizeof(u32) },
+        { 9, RHI_DESCRIPTOR_STORAGE_BUFFER, nullptr, nullptr, res.get(cascadeDataBuf), 0, mCascadeDataBuffer.capacity },
+      };
+      backend->updateDescriptorSet(lightingSet, writes, 10);
+
+      backend->bindPipeline(cmd, mLightingPipeline);
+      backend->bindDescriptorSet(cmd, mLightingPipeline, 0, lightingSet);
+
+      LightingPC pc = makeLightingConstants(world);
+      pc.tileGrid = glm::uvec4(tilesX, kTileSizePx, kMaxLightsPerTile, 0u);
+      backend->pushConstants(cmd, mLightingPipeline, RHI_SHADER_STAGE_FRAGMENT, 0, sizeof(pc), &pc);
+      backend->draw(cmd, 3, 1, 0, 0);
+    }
+  );
+
+  rg.addPass("BloomExtract", RG_PASS_RASTER,
+    [&](RenderGraph::PassBuilder& b) {
+      hdrColor    = b.read(hdrColor, RHI_USAGE_SAMPLED_TEXTURE);
+      bloomBright = b.write(bloomBright, RHI_USAGE_COLOR_ATTACHMENT);
+    },
+    [&](RGResources& res, void* cmd) {
+      void* set = mBloomExtractSets[backend->getCurrentFrameIndex()];
+      RHIDescriptorWrite write{ 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(hdrColor), mHdrSampler, nullptr, 0, 0 };
+      backend->updateDescriptorSet(set, &write, 1);
+
+      backend->bindPipeline(cmd, mBloomExtractPipeline);
+      backend->bindDescriptorSet(cmd, mBloomExtractPipeline, 0, set);
+      backend->draw(cmd, 3, 1, 0, 0);
+    }
+  );
+
+  rg.addPass("BloomBlur", RG_PASS_RASTER,
+    [&](RenderGraph::PassBuilder& b) {
+      bloomBright = b.read(bloomBright, RHI_USAGE_SAMPLED_TEXTURE);
+      bloomBlur   = b.write(bloomBlur, RHI_USAGE_COLOR_ATTACHMENT);
+    },
+    [&](RGResources& res, void* cmd) {
+      void* set = mBloomBlurSets[backend->getCurrentFrameIndex()];
+      RHIDescriptorWrite write{ 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(bloomBright), mHdrSampler, nullptr, 0, 0 };
+      backend->updateDescriptorSet(set, &write, 1);
+
+      backend->bindPipeline(cmd, mBloomBlurPipeline);
+      backend->bindDescriptorSet(cmd, mBloomBlurPipeline, 0, set);
+      backend->draw(cmd, 3, 1, 0, 0);
+    }
+  );
+
+  rg.addPass("Composite", RG_PASS_RASTER,
+    [&](RenderGraph::PassBuilder& b) {
+      hdrColor  = b.read(hdrColor, RHI_USAGE_SAMPLED_TEXTURE);
+      bloomBlur = b.read(bloomBlur, RHI_USAGE_SAMPLED_TEXTURE);
+      hdrFinal  = b.write(hdrFinal, RHI_USAGE_COLOR_ATTACHMENT);
+    },
+    [&](RGResources& res, void* cmd) {
+      void* set = mCompositeSets[backend->getCurrentFrameIndex()];
+      RHIDescriptorWrite writes[2] = {
+        { 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(hdrColor),  mHdrSampler, nullptr, 0, 0 },
+        { 1, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(bloomBlur), mHdrSampler, nullptr, 0, 0 },
+      };
+      backend->updateDescriptorSet(set, writes, 2);
+
+      backend->bindPipeline(cmd, mCompositePipeline);
+      backend->bindDescriptorSet(cmd, mCompositePipeline, 0, set);
+      backend->draw(cmd, 3, 1, 0, 0);
+    }
+  );
+
+  rg.addPass("Present", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+    [&](RenderGraph::PassBuilder& b) {
+      switch (debugViewMode) {
+        case 1:  gAlbedo          = b.read(gAlbedo,          RHI_USAGE_SAMPLED_TEXTURE); break;
+        case 2:  gNormal          = b.read(gNormal,          RHI_USAGE_SAMPLED_TEXTURE); break;
+        case 3:  gDepth           = b.read(gDepth,           RHI_USAGE_SAMPLED_TEXTURE); break;
+        case 4:  bloomBright      = b.read(bloomBright,      RHI_USAGE_SAMPLED_TEXTURE); break;
+        case 5:  bloomBlur        = b.read(bloomBlur,        RHI_USAGE_SAMPLED_TEXTURE); break;
+        case 6:  shadowCascadeTex = b.read(shadowCascadeTex, RHI_USAGE_SAMPLED_TEXTURE); break;
+        case 7:  shadowAtlasTex   = b.read(shadowAtlasTex,   RHI_USAGE_SAMPLED_TEXTURE); break;
+        default: hdrFinal         = b.read(hdrFinal,         RHI_USAGE_SAMPLED_TEXTURE); break;
+      }
+      backbuffer = b.write(backbuffer, RHI_USAGE_COLOR_ATTACHMENT);
+    },
+    [&](RGResources& res, void* cmd) {
+      void* source  = nullptr;
+      void* sampler = nullptr;
+      switch (debugViewMode) {
+        case 1:  source = res.get(gAlbedo);          sampler = mGbufferSampler; break;
+        case 2:  source = res.get(gNormal);          sampler = mGbufferSampler; break;
+        case 3:  source = res.get(gDepth);           sampler = mGbufferSampler; break;
+        case 4:  source = res.get(bloomBright);      sampler = mHdrSampler;     break;
+        case 5:  source = res.get(bloomBlur);        sampler = mHdrSampler;     break;
+        case 6:  source = res.get(shadowCascadeTex); sampler = mShadowSampler;  break;
+        case 7:  source = res.get(shadowAtlasTex);   sampler = mShadowSampler;  break;
+        default: source = res.get(hdrFinal);         sampler = mHdrSampler;     break;
+      }
+
+      void* presentSet = mPresentSets[backend->getCurrentFrameIndex()];
+      RHIDescriptorWrite write{ 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, source, sampler, nullptr, 0, 0 };
+      backend->updateDescriptorSet(presentSet, &write, 1);
+
+      backend->bindPipeline(cmd, mPresentPipeline);
+      backend->bindDescriptorSet(cmd, mPresentPipeline, 0, presentSet);
+
+      PresentPC pc = makePresentConstants(mDesc.exposure, debugViewMode);
+      backend->pushConstants(cmd, mPresentPipeline, RHI_SHADER_STAGE_FRAGMENT, 0, sizeof(pc), &pc);
+      backend->draw(cmd, 3, 1, 0, 0);
+    }
+  );
+
+  const auto recordStart = std::chrono::high_resolution_clock::now();
+  rg.compile();
+  rg.plan();
+  rg.allocate();
+  rg.execute(cmdBuf);
+  mLastCpuRecordMs = std::chrono::duration<float, std::milli>(
+    std::chrono::high_resolution_clock::now() - recordStart).count();
 }
 
 void Renderer::createResources() {
@@ -414,8 +866,11 @@ void Renderer::shutdown() {
   mGraph.destroy();
   mModels.destroyAll(mBackend);
   mLights.destroyAll(mBackend);
+  destroyGrowable(mShadowInfoBuffer);
+  destroyGrowable(mCascadeDataBuffer);
   mPendingModelAdds.clear();
   mPendingModelRemovals.clear();
+  mLastCpuRecordMs = 0.0f;
   mBackend = nullptr;
   mOwnedBackend.reset();
 }

@@ -59,6 +59,16 @@ public:
 
   IRHIBackend* backend() const { return mBackend; }
 
+  // Builds and executes one frame's render graph for the application-owned world.
+  void renderFrame(const World& world);
+  i32   debugViewMode() const { return mDesc.debugViewMode; }
+  void  setDebugViewMode(i32 mode) { mDesc.debugViewMode = mode; }
+  float exposure() const { return mDesc.exposure; }
+  void  setExposure(float exposure) { mDesc.exposure = exposure; }
+  const std::vector<RGPassTiming>& passTimings() const { return mGraph.passTimings(); }
+  float lastCpuRecordMs() const { return mLastCpuRecordMs; }
+  void  dumpGraphJSON(const char* path) const { mGraph.dumpJSON(path); }
+
   // Scene data owned by the renderer. Model GPU-buffer changes are queued and applied at
   // the start of the next renderFrame(); the application never touches the registries.
   ModelHandle loadModel(const std::string& path, std::string* error = nullptr);
@@ -86,6 +96,19 @@ private:
   void createResources();
   void shutdown();
   void processPendingModelChanges();
+
+  struct GrowableBuffer {
+    struct Slot {
+      void*          handle   = nullptr;
+      u32            capacity = 0;
+      RHIMemoryBlock block{};
+    };
+    std::vector<Slot> slots;
+    void* handle   = nullptr;
+    u32   capacity = 0;
+  };
+  void uploadGrowable(GrowableBuffer& buf, const void* data, u32 size);
+  void destroyGrowable(GrowableBuffer& buf);
 
   struct PendingModelAdd {
     ModelHandle handle;
@@ -133,6 +156,9 @@ private:
   LightRegistry mLights;
   std::vector<PendingModelAdd> mPendingModelAdds;
   std::vector<ModelHandle>     mPendingModelRemovals;
+  GrowableBuffer mShadowInfoBuffer;
+  GrowableBuffer mCascadeDataBuffer;
+  float          mLastCpuRecordMs = 0.0f;
 
   void* mBackbufferHandle = nullptr; // VkImage owned by the swapchain
   u32   mWidth            = 1280;

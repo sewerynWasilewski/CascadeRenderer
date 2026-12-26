@@ -2,6 +2,7 @@
 #include "rg/RenderGraph.h"
 #include "renderer/renderer.h"
 #include "mock_backend.h"
+#include <string>
 
 
 TEST_CASE("Renderer::buildGraph schedules GBuffer -> Lighting -> Present") {
@@ -168,4 +169,53 @@ TEST_CASE("Renderer owns lights through its public API") {
   renderer.removeLight(handle);
   CHECK(renderer.lightCount() == 0);
   CHECK(renderer.light(handle) == nullptr);
+}
+
+namespace {
+
+struct RenderTestBackend final : MockBackend {
+  unsigned char scratch[4096]{};
+
+  void* map(RHIMemoryBlock) override { return scratch; }
+  void  unmap(RHIMemoryBlock) override {}
+  void* getCurrentSwapchainImage() const override { return reinterpret_cast<void*>(0x7777); }
+};
+
+} // namespace
+
+TEST_CASE("Renderer::renderFrame builds the deferred pass chain and applies queued models") {
+  RenderTestBackend backend;
+  Renderer renderer;
+  renderer.init(&backend, RendererDesc{});
+  renderer.createSwapChain(nullptr, 64, 64);
+
+  World world;
+  const ModelHandle cube = renderer.addDefaultCube();
+  REQUIRE(cube.valid());
+  CHECK(renderer.model(cube) == nullptr); // uploaded at the start of renderFrame
+  world.instances.push_back(ModelInstance{ cube, glm::mat4(1.0f), false });
+
+  renderer.beginFrame();
+  renderer.renderFrame(world);
+
+  REQUIRE(renderer.model(cube) != nullptr);
+  const RenderGraph& rg = renderer.graph();
+  REQUIRE(rg.passes().size() == 9);
+  CHECK(rg.sortedPasses().size() == 9);
+  CHECK(renderer.lastCpuRecordMs() >= 0.0f);
+
+  renderer.endFrame();
+
+  // Switching to Normal makes hdrFinal unread, so Composite is culled.
+  renderer.setDebugViewMode(2);
+  renderer.beginFrame();
+  renderer.renderFrame(world);
+
+  bool compositeLive = false;
+  for (u32 passId : renderer.graph().sortedPasses()) {
+    if (std::string(renderer.graph().passes()[passId].name) == "Composite") compositeLive = true;
+  }
+  CHECK_FALSE(compositeLive);
+
+  renderer.endFrame();
 }
