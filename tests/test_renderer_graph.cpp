@@ -2,6 +2,8 @@
 #include "rg/RenderGraph.h"
 #include "renderer/renderer.h"
 #include "mock_backend.h"
+#include <filesystem>
+#include <fstream>
 #include <string>
 
 
@@ -208,6 +210,7 @@ TEST_CASE("Renderer::renderFrame builds the deferred pass chain and applies queu
 
   // Switching to Normal makes hdrFinal unread, so Composite is culled.
   renderer.setDebugViewMode(2);
+  CHECK(renderer.debugViewMode() == 2);
   renderer.beginFrame();
   renderer.renderFrame(world);
 
@@ -218,4 +221,87 @@ TEST_CASE("Renderer::renderFrame builds the deferred pass chain and applies queu
   CHECK_FALSE(compositeLive);
 
   renderer.endFrame();
+}
+
+TEST_CASE("Renderer::loadModel queues uploads, reports errors, and can cancel pending models") {
+  RenderTestBackend backend;
+  Renderer renderer;
+  renderer.init(&backend, RendererDesc{});
+  renderer.createSwapChain(nullptr, 64, 64);
+
+  const std::filesystem::path modelPath =
+    std::filesystem::temp_directory_path() / "cascade_renderer_test_model.obj";
+  {
+    std::ofstream out(modelPath, std::ios::binary | std::ios::trunc);
+    out << "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+  }
+
+  std::string error = "sentinel";
+  const ModelHandle pending = renderer.loadModel(modelPath.string(), &error);
+  REQUIRE(pending.valid());
+  CHECK(error.empty());
+  CHECK(renderer.model(pending) == nullptr); // uploaded at the start of renderFrame
+
+  renderer.removeModel(pending); // cancel before upload
+  World world;
+  renderer.beginFrame();
+  renderer.renderFrame(world);
+  CHECK(renderer.model(pending) == nullptr);
+  renderer.endFrame();
+
+  const ModelHandle loaded = renderer.loadModel(modelPath.string(), &error);
+  REQUIRE(loaded.valid());
+  world.instances.push_back(ModelInstance{ loaded, glm::mat4(1.0f), false });
+  renderer.beginFrame();
+  renderer.renderFrame(world);
+
+  const ModelAsset* asset = renderer.model(loaded);
+  REQUIRE(asset != nullptr);
+  CHECK(asset->sourcePath == modelPath.string());
+  CHECK(asset->vertexCount == 3);
+  CHECK(asset->indexCount == 3);
+  renderer.endFrame();
+
+  world.instances.clear();
+  renderer.removeModel(loaded);
+  renderer.beginFrame();
+  renderer.renderFrame(world);
+  CHECK(renderer.model(loaded) == nullptr);
+  renderer.endFrame();
+
+  error.clear();
+  CHECK_FALSE(renderer.loadModel("cascade_missing_model_file.obj", &error).valid());
+  CHECK_FALSE(error.empty());
+
+  std::filesystem::remove(modelPath);
+}
+
+TEST_CASE("Renderer::dumpGraphJSON writes the compiled pass list") {
+  RenderTestBackend backend;
+  Renderer renderer;
+  renderer.init(&backend, RendererDesc{});
+  renderer.createSwapChain(nullptr, 64, 64);
+
+  World world;
+  world.instances.push_back(ModelInstance{ renderer.addDefaultCube(), glm::mat4(1.0f), false });
+
+  renderer.beginFrame();
+  renderer.renderFrame(world);
+
+  const std::filesystem::path jsonPath =
+    std::filesystem::temp_directory_path() / "cascade_renderer_test_graph.json";
+  renderer.dumpGraphJSON(jsonPath.string().c_str());
+
+  std::string content;
+  {
+    std::ifstream in(jsonPath, std::ios::binary);
+    REQUIRE(in);
+    content.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  }
+  CHECK(content.find("\"passes\"") != std::string::npos);
+  CHECK(content.find("\"GBuffer\"") != std::string::npos);
+  CHECK(content.find("\"LightCull\"") != std::string::npos);
+
+  renderer.endFrame();
+  std::filesystem::remove(jsonPath);
 }
