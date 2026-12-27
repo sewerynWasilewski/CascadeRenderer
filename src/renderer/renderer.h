@@ -62,6 +62,17 @@ public:
   void  setDebugViewMode(i32 mode) { mDesc.debugViewMode = mode; }
   float exposure() const { return mDesc.exposure; }
   void  setExposure(float exposure) { mDesc.exposure = exposure; }
+
+  float cascadeSplitLambda() const { return mDesc.cascadeSplitLambda; }
+  void  setCascadeSplitLambda(float lambda) { mDesc.cascadeSplitLambda = lambda; }
+
+  u32  shadowAtlasGridSize() const { return mDesc.shadowAtlasGridSize; }
+  u32  shadowAtlasTileSize() const { return mDesc.shadowAtlasTileSize; }
+  void setShadowAtlas(u32 gridSize, u32 tileSize);
+
+  u32  cascadeAtlasTileSize() const { return mDesc.cascadeAtlasTileSize; }
+  void setCascadeAtlasTileSize(u32 tileSize);
+
   const std::vector<RGPassTiming>& passTimings() const { return mGraph.passTimings(); }
   float lastCpuRecordMs() const { return mLastCpuRecordMs; }
   void  dumpGraphJSON(const char* path) const { mGraph.dumpJSON(path); }

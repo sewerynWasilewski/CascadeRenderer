@@ -146,6 +146,21 @@ void Renderer::createSwapChain(void* nativeSurface, u32 framebufferWidth, u32 fr
   mBackend->createSwapChain(nativeSurface, framebufferWidth, framebufferHeight);
 }
 
+void Renderer::setShadowAtlas(u32 gridSize, u32 tileSize) {
+  if (gridSize == 0 || tileSize == 0)
+    throw std::invalid_argument("Renderer::setShadowAtlas: gridSize and tileSize must be > 0");
+  mDesc.shadowAtlasGridSize = gridSize;
+  mDesc.shadowAtlasTileSize = tileSize;
+  mShadowAtlas = TextureAtlas(gridSize, tileSize);
+}
+
+void Renderer::setCascadeAtlasTileSize(u32 tileSize) {
+  if (tileSize == 0)
+    throw std::invalid_argument("Renderer::setCascadeAtlasTileSize: tileSize must be > 0");
+  mDesc.cascadeAtlasTileSize = tileSize;
+  mCascadeAtlas = TextureAtlas(2, tileSize);
+}
+
 void Renderer::beginFrame() { mBackend->beginFrame(); }
 void Renderer::endFrame()   { mGraph.reset(); mBackend->endFrame(); }
 

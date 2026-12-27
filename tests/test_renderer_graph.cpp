@@ -4,6 +4,7 @@
 #include "mock_backend.h"
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 
 
@@ -239,4 +240,33 @@ TEST_CASE("Renderer::dumpGraphJSON writes the compiled pass list") {
 
   renderer.endFrame();
   std::filesystem::remove(jsonPath);
+}
+
+TEST_CASE("Renderer runtime setters update settings and survive a frame") {
+  RenderTestBackend backend;
+  Renderer renderer;
+  renderer.init(&backend, RendererDesc{});
+  renderer.createSwapChain(nullptr, 64, 64);
+
+  renderer.setExposure(2.0f);
+  CHECK(renderer.exposure() == doctest::Approx(2.0f));
+  renderer.setDebugViewMode(3);
+  CHECK(renderer.debugViewMode() == 3);
+  renderer.setCascadeSplitLambda(0.75f);
+  CHECK(renderer.cascadeSplitLambda() == doctest::Approx(0.75f));
+  renderer.setShadowAtlas(4, 256);
+  CHECK(renderer.shadowAtlasGridSize() == 4);
+  CHECK(renderer.shadowAtlasTileSize() == 256);
+  renderer.setCascadeAtlasTileSize(1024);
+  CHECK(renderer.cascadeAtlasTileSize() == 1024);
+
+  CHECK_THROWS_AS(renderer.setShadowAtlas(0, 256), std::invalid_argument);
+  CHECK_THROWS_AS(renderer.setShadowAtlas(4, 0), std::invalid_argument);
+  CHECK_THROWS_AS(renderer.setCascadeAtlasTileSize(0), std::invalid_argument);
+
+  World world;
+  world.instances.push_back(ModelInstance{ renderer.addDefaultCube(), glm::mat4(1.0f), false });
+  renderer.beginFrame();
+  renderer.renderFrame(world);
+  renderer.endFrame();
 }
