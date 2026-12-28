@@ -294,7 +294,7 @@ void Renderer::destroyGrowable(GrowableBuffer& buf) {
   buf.capacity = 0;
 }
 
-void Renderer::renderFrame(const World& world) {
+void Renderer::renderFrame(const World& world, i32 debugViewMode) {
   assert(mBackend);
   RenderGraph& rg = mGraph;
   IRHIBackend* backend = mBackend;
@@ -308,7 +308,6 @@ void Renderer::renderFrame(const World& world) {
 
   const u32 kTileSizePx       = mDesc.tileSizePx;
   const u32 kMaxLightsPerTile = mDesc.maxLightsPerTile;
-  const i32 debugViewMode     = mDesc.debugViewMode;
 
   void* cmdBuf = backend->getCurrentCommandBuffer();
 

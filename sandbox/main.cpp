@@ -253,7 +253,7 @@ int main(int argc, char** argv) {
 
     initDebugUI(renderer, window);
 
-    int debugViewMode = renderer.debugViewMode();
+    int debugViewMode = 0; // UI-local state, passed into renderFrame() each frame
     const char* kDebugViewModes[] = { "Lit", "Albedo", "Normal", "Depth", "BloomBright", "BloomBlur", "ShadowCascades", "ShadowAtlas" };
     GpuHistory gpuHistory;
     bool requestGraphDump = false;
@@ -291,8 +291,7 @@ int main(int argc, char** argv) {
       }
 
       renderer.beginFrame();
-      renderer.setDebugViewMode(debugViewMode);
-      renderer.renderFrame(world);
+      renderer.renderFrame(world, debugViewMode);
 
       // Models queued from the UI are uploaded at the start of renderFrame(); frame the scene
       // once their assets are actually resident.

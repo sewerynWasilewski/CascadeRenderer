@@ -26,7 +26,6 @@ struct RendererDesc {
   u32   cascadeAtlasTileSize = 4096;
   float cascadeSplitLambda   = 0.5f;
   float exposure             = 1.0f;
-  i32   debugViewMode        = 0;
 };
 
 class Renderer {
@@ -57,9 +56,11 @@ public:
   IRHIBackend* backend() const { return mBackend; }
 
   // Builds and executes one frame's render graph for the application-owned world.
-  void renderFrame(const World& world);
-  i32   debugViewMode() const { return mDesc.debugViewMode; }
-  void  setDebugViewMode(i32 mode) { mDesc.debugViewMode = mode; }
+  // debugViewMode picks the Present pass's output (0 = lit, see kDebugViewModes in sandbox) -
+  // a per-frame render parameter, not renderer state, so it's an argument rather than a setter.
+  // TODO: temporary home - once render-graph strategies land, debugViewMode is specific to
+  // the default deferred strategy's Present pass and should move there, off Renderer entirely.
+  void renderFrame(const World& world, i32 debugViewMode = 0);
   float exposure() const { return mDesc.exposure; }
   void  setExposure(float exposure) { mDesc.exposure = exposure; }
 
@@ -130,6 +131,11 @@ private:
   RenderGraph   mGraph;
 
   // Owned once at init and released in shutdown.
+  // TODO: this pipeline/layout/sampler/set block, mShadowAtlas/mCascadeAtlas below, and
+  // mShadowInfoBuffer/mCascadeDataBuffer/mObjectDataBuffer further down are all specific to
+  // this one deferred pass graph - once render-graph strategies exist, they belong to
+  // DefaultRenderGraphStrategy, not Renderer. mModels/mLights/mTextures do NOT move - they're
+  // the scene-data substrate any strategy would need.
   void* mGbufferPipeline       = nullptr;
   void* mShadowPipeline        = nullptr;
   void* mCullPipeline          = nullptr;

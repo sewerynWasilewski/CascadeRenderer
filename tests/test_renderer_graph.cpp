@@ -145,10 +145,8 @@ TEST_CASE("Renderer::renderFrame builds the deferred pass chain and applies queu
   renderer.endFrame();
 
   // Switching to Normal makes hdrFinal unread, so Composite is culled.
-  renderer.setDebugViewMode(2);
-  CHECK(renderer.debugViewMode() == 2);
   renderer.beginFrame();
-  renderer.renderFrame(world);
+  renderer.renderFrame(world, 2);
 
   bool compositeLive = false;
   for (u32 passId : renderer.graph().sortedPasses()) {
@@ -250,8 +248,6 @@ TEST_CASE("Renderer runtime setters update settings and survive a frame") {
 
   renderer.setExposure(2.0f);
   CHECK(renderer.exposure() == doctest::Approx(2.0f));
-  renderer.setDebugViewMode(3);
-  CHECK(renderer.debugViewMode() == 3);
   renderer.setCascadeSplitLambda(0.75f);
   CHECK(renderer.cascadeSplitLambda() == doctest::Approx(0.75f));
   renderer.setShadowAtlas(4, 256);
