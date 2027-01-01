@@ -75,6 +75,9 @@ TEST_CASE("Renderer::init owns and releases its pipeline/sampler/layout resource
     Renderer renderer;
     renderer.init(&backend, RendererDesc{});
     CHECK(renderer.backend() == &backend);
+    renderer.setRenderGraphStrategyByName("default_rg");
+    CHECK(backend.pipelinesCreated == 8);
+    CHECK(backend.pipelinesDestroyed == 0);
   }
 
   CHECK(backend.pipelinesCreated == 8); // 7 raster + 1 compute
@@ -111,7 +114,7 @@ TEST_CASE("Renderer owns lights through its public API") {
 
 namespace {
 
-struct RenderTestBackend final : MockBackend {
+struct RenderTestBackend : MockBackend {
   unsigned char scratch[4096]{};
 
   void* map(RHIMemoryBlock) override { return scratch; }
@@ -265,4 +268,164 @@ TEST_CASE("Renderer runtime setters update settings and survive a frame") {
   renderer.beginFrame();
   renderer.renderFrame(world);
   renderer.endFrame();
+}
+
+TEST_CASE("A custom strategy replaces the deferred graph and can switch back between frames") {
+  struct Custom final : IRenderGraphStrategy {
+    int builds = 0, executions = 0;
+    void build(RenderGraph& rg, const World& world, RendererResources& frame) override {
+      ++builds;
+      CHECK(frame.width == 80);
+      CHECK(frame.height == 48);
+      REQUIRE(world.instances.size() == 1);
+      CHECK(frame.models.find(world.instances.front().handle) != nullptr);
+      CHECK(frame.lights.count() == 1);
+      CHECK(frame.backbuffer.valid());
+      rg.addPass("Custom", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+        [&](RenderGraph::PassBuilder& b) {
+          frame.backbuffer = b.write(frame.backbuffer, RHI_USAGE_COLOR_ATTACHMENT);
+        },
+        [this](RGResources&, void*) { ++executions; });
+    }
+  };
+
+  struct CountingBackend final : RenderTestBackend {
+    int pipelines = 0;
+    void* createPipeline(const RHIPipelineDesc& desc) override {
+      ++pipelines;
+      return MockBackend::createPipeline(desc);
+    }
+  };
+  CountingBackend backend;
+  Renderer renderer;
+  auto custom = std::make_unique<Custom>();
+  auto* observed = custom.get();
+  renderer.setRenderGraphStrategy(std::move(custom));
+  renderer.init(&backend);
+  CHECK(backend.pipelines == 7);
+  renderer.createSwapChain(nullptr, 80, 48);
+  World world;
+  world.instances.push_back({renderer.addDefaultCube(), glm::mat4(1.0f), false});
+  renderer.addLight(LightType::Point, {}, {}, glm::vec3(1.0f));
+
+  CHECK_THROWS_AS(renderer.setRenderGraphStrategyByName("unknown"), std::invalid_argument);
+  for (int i = 1; i <= 2; ++i) {
+    renderer.beginFrame();
+    renderer.renderFrame(world);
+    CHECK_THROWS_AS(renderer.setRenderGraphStrategy(nullptr), std::logic_error);
+    REQUIRE(renderer.graph().passes().size() == 1);
+    CHECK(std::string(renderer.graph().passes()[0].name) == "Custom");
+    CHECK(observed->builds == i);
+    CHECK(observed->executions == i);
+    renderer.endFrame();
+  }
+
+  renderer.setRenderGraphStrategyByName("default_rg");
+  CHECK(backend.pipelines == 7);
+  renderer.beginFrame();
+  renderer.renderFrame(world);
+  CHECK(renderer.graph().sortedPasses().size() == 9);
+  renderer.endFrame();
+
+  renderer.setRenderGraphStrategy(std::make_unique<Custom>());
+  renderer.beginFrame();
+  renderer.renderFrame(world);
+  CHECK(renderer.graph().sortedPasses().size() == 1);
+  renderer.endFrame();
+  renderer.setRenderGraphStrategy(nullptr);
+  CHECK(backend.pipelines == 7);
+  renderer.beginFrame();
+  renderer.renderFrame(world);
+  CHECK(renderer.graph().sortedPasses().size() == 9);
+  renderer.endFrame();
+}
+
+TEST_CASE("Default hooks can route HDR through a pass that follows ordinary graph culling") {
+  RenderTestBackend backend;
+  Renderer renderer;
+  renderer.init(&backend);
+  renderer.createSwapChain(nullptr, 64, 64);
+  int executions = 0;
+  auto strategy = std::make_unique<DefaultRenderGraphStrategy>();
+  strategy->beforePresent = [&](RenderGraph& rg, const World&, RendererResources& frame,
+                                DefaultRenderGraphStrategy::Images& images) {
+    const auto input = images.hdrFinal;
+    auto output = rg.createImage("filtered", RHI_MEMORY_GPU_ONLY,
+      RHITextureDesc{frame.width, frame.height, 1, 1, 1, RHI_FORMAT_RGBA16_FLOAT,
+                     RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
+    rg.addPass("Filter", RG_PASS_RASTER,
+      [&](RenderGraph::PassBuilder& b) {
+        b.read(input, RHI_USAGE_SAMPLED_TEXTURE);
+        images.hdrFinal = b.write(output, RHI_USAGE_COLOR_ATTACHMENT);
+      },
+      [input, &executions](RGResources& res, void*) {
+        CHECK(res.get(input) != nullptr);
+        ++executions;
+      });
+  };
+  renderer.setRenderGraphStrategy(std::move(strategy));
+  World world;
+  renderer.beginFrame();
+  renderer.renderFrame(world);
+  CHECK(renderer.graph().sortedPasses().size() == 10);
+  CHECK(executions == 1);
+  renderer.endFrame();
+
+  renderer.beginFrame();
+  renderer.renderFrame(world, 2);
+  CHECK(executions == 1);
+  renderer.endFrame();
+}
+
+TEST_CASE("A failed replacement releases partial resources and leaves the active strategy usable") {
+  struct Failing final : IRenderGraphStrategy {
+    explicit Failing(bool& cleaned) : released(cleaned) {}
+    bool& released;
+    void initialize(const RendererContext&) override { throw std::runtime_error("init failed"); }
+    void build(RenderGraph&, const World&, RendererResources&) override { FAIL("unexpected build"); }
+    void shutdown() noexcept override { released = true; }
+  };
+
+  RenderTestBackend backend;
+  bool released = false;
+  Renderer renderer;
+  renderer.init(&backend);
+  renderer.createSwapChain(nullptr, 64, 64);
+  CHECK_THROWS_AS(renderer.setRenderGraphStrategy(std::make_unique<Failing>(released)), std::runtime_error);
+  CHECK(released);
+  renderer.beginFrame();
+  renderer.renderFrame(World{});
+  CHECK(renderer.graph().sortedPasses().size() == 9);
+  renderer.endFrame();
+}
+
+TEST_CASE("Default injection points see the original pass sequence for every debug view") {
+  RenderTestBackend backend;
+  Renderer renderer;
+  std::vector<std::string> stages;
+  auto strategy = std::make_unique<DefaultRenderGraphStrategy>();
+  auto observe = [&](RenderGraph& graph, const World&, RendererResources&,
+                     DefaultRenderGraphStrategy::Images&) {
+    REQUIRE_FALSE(graph.passes().empty());
+    stages.emplace_back(graph.passes().back().name);
+  };
+  strategy->afterGBuffer = observe;
+  strategy->afterLighting = observe;
+  strategy->beforePresent = observe;
+  renderer.setRenderGraphStrategy(std::move(strategy));
+  renderer.init(&backend);
+  renderer.createSwapChain(nullptr, 64, 64);
+  World world;
+  world.instances.push_back({renderer.addDefaultCube(), glm::mat4(1.0f), false});
+  renderer.addLight(LightType::Point, {}, {0, -1, 0}, glm::vec3(1));
+  const std::vector<std::string> expected{"GBuffer", "Lighting", "Composite"};
+  for (int view = 0; view < 8; ++view) {
+    stages.clear();
+    renderer.beginFrame();
+    renderer.renderFrame(world, view);
+    CHECK(stages == expected);
+    REQUIRE(renderer.graph().passes().size() == 9);
+    CHECK(std::string(renderer.graph().passes().back().name) == "Present");
+    renderer.endFrame();
+  }
 }

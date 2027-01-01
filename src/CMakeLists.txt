@@ -7,6 +7,7 @@ set(RENDERER_SOURCES
   renderer/texture_registry.cpp
   renderer/texture_atlas.cpp
   renderer/renderer.cpp
+  renderer/render_graph_strategy.cpp
   renderer/shader_loader.cpp
   rg/RenderGraph.cpp
 )

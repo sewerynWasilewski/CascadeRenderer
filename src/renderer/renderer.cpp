@@ -306,14 +306,27 @@ void Renderer::renderFrame(const World& world, i32 debugViewMode) {
   backend->getSwapchainExtent(fbWidth, fbHeight);
   if (fbWidth == 0 || fbHeight == 0) { fbWidth = mWidth; fbHeight = mHeight; }
 
-  const u32 kTileSizePx       = mDesc.tileSizePx;
-  const u32 kMaxLightsPerTile = mDesc.maxLightsPerTile;
-
   void* cmdBuf = backend->getCurrentCommandBuffer();
 
   RGResourceHandle backbuffer = rg.importImage("backbuffer", RHI_MEMORY_GPU_ONLY,
     RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1, RHI_FORMAT_BGRA8_SRGB},
     backend->getCurrentSwapchainImage(), RHI_USAGE_COLOR_ATTACHMENT);
+
+  mLights.upload(backend);
+  mStrategies.build(*this, world, backbuffer, fbWidth, fbHeight, debugViewMode);
+
+  executeGraph(cmdBuf);
+}
+
+void Renderer::buildDefaultGraph(RenderGraph& rg, const World& world, RendererResources& frame,
+                                 const DefaultRenderGraphStrategy& strategy) {
+  auto* backend = mBackend;
+  const u32 fbWidth = frame.width, fbHeight = frame.height;
+  const i32 debugViewMode = frame.debugViewMode;
+  auto& backbuffer = frame.backbuffer;
+
+  const u32 kTileSizePx       = mDesc.tileSizePx;
+  const u32 kMaxLightsPerTile = mDesc.maxLightsPerTile;
 
   RGResourceHandle gAlbedo = rg.createImage("gAlbedo", RHI_MEMORY_GPU_ONLY,
     RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1,
@@ -340,8 +353,6 @@ void Renderer::renderFrame(const World& world, i32 debugViewMode) {
     RHITextureDesc{static_cast<u32>(fbWidth), static_cast<u32>(fbHeight), 1, 1, 1,
                    RHI_FORMAT_RGBA16_FLOAT, RHI_USAGE_COLOR_ATTACHMENT | RHI_USAGE_SAMPLED_TEXTURE});
 
-  mLights.upload(backend);
-
   const u32 tilesX    = (static_cast<u32>(fbWidth)  + kTileSizePx - 1) / kTileSizePx;
   const u32 tilesY    = (static_cast<u32>(fbHeight) + kTileSizePx - 1) / kTileSizePx;
   const u32 tileCount = tilesX * tilesY;
@@ -359,7 +370,7 @@ void Renderer::renderFrame(const World& world, i32 debugViewMode) {
       lightCounts  = b.write(lightCounts, RHI_USAGE_STORAGE_BUFFER);
       lightIndices = b.write(lightIndices, RHI_USAGE_STORAGE_BUFFER);
     },
-    [&](RGResources& res, void* cmd) {
+    [=, this, &world](RGResources& res, void* cmd) {
       void* cullSet = mCullSets[backend->getCurrentFrameIndex()];
       RHIDescriptorWrite writes[3] = {
         { 0, RHI_DESCRIPTOR_STORAGE_BUFFER, nullptr, nullptr, res.get(lightsBuf),    0, mLights.bufferSize() },
@@ -389,7 +400,7 @@ void Renderer::renderFrame(const World& world, i32 debugViewMode) {
     RHIRect   rect;
   };
 
-  auto drawShadowTasks = [&](void* cmd, const std::vector<ShadowCastTask>& tasks) {
+  auto drawShadowTasks = [this, backend, &world](void* cmd, const std::vector<ShadowCastTask>& tasks) {
     backend->bindPipeline(cmd, mShadowPipeline);
 
     for (const ShadowCastTask& task : tasks) {
@@ -464,7 +475,7 @@ void Renderer::renderFrame(const World& world, i32 debugViewMode) {
     [&](RenderGraph::PassBuilder& b) {
       shadowAtlasTex = b.write(shadowAtlasTex, RHI_USAGE_DEPTH_ATTACHMENT);
     },
-    [&](RGResources&, void* cmd) {
+    [drawShadowTasks, shadowTasks = std::move(shadowTasks)](RGResources&, void* cmd) {
       drawShadowTasks(cmd, shadowTasks);
     }
   );
@@ -505,7 +516,7 @@ void Renderer::renderFrame(const World& world, i32 debugViewMode) {
     [&](RenderGraph::PassBuilder& b) {
       shadowCascadeTex = b.write(shadowCascadeTex, RHI_USAGE_DEPTH_ATTACHMENT);
     },
-    [&](RGResources&, void* cmd) {
+    [drawShadowTasks, cascadeTasks = std::move(cascadeTasks)](RGResources&, void* cmd) {
       drawShadowTasks(cmd, cascadeTasks);
     }
   );
@@ -563,7 +574,7 @@ void Renderer::renderFrame(const World& world, i32 debugViewMode) {
       gDepth  = b.write(gDepth,  RHI_USAGE_DEPTH_ATTACHMENT);
       objectDataBuf = b.read(objectDataBuf, RHI_USAGE_STORAGE_BUFFER);
     },
-    [&](RGResources& res, void* cmd) {
+    [this, backend, objectDataBuf, gbufferDraws = std::move(gbufferDraws)](RGResources& res, void* cmd) {
       void* gbufferSet = mGbufferSets[backend->getCurrentFrameIndex()];
       RHIDescriptorWrite objectWrite{
         .binding = 1,
@@ -586,6 +597,10 @@ void Renderer::renderFrame(const World& world, i32 debugViewMode) {
     }
   );
 
+  DefaultRenderGraphStrategy::Images images{gAlbedo, gNormal, gDepth, shadowAtlasTex,
+    shadowCascadeTex, hdrColor, bloomBright, bloomBlur, hdrFinal};
+  strategy.inject(strategy.afterGBuffer, rg, world, frame, images);
+
   rg.addPass("Lighting", RG_PASS_RASTER,
     [&](RenderGraph::PassBuilder& b) {
       gAlbedo          = b.read(gAlbedo,          RHI_USAGE_SAMPLED_TEXTURE);
@@ -600,7 +615,7 @@ void Renderer::renderFrame(const World& world, i32 debugViewMode) {
       lightIndices     = b.read(lightIndices,     RHI_USAGE_STORAGE_BUFFER);
       hdrColor         = b.write(hdrColor, RHI_USAGE_COLOR_ATTACHMENT);
     },
-    [&](RGResources& res, void* cmd) {
+    [=, this, &world](RGResources& res, void* cmd) {
       void* lightingSet = mLightingSets[backend->getCurrentFrameIndex()];
       RHIDescriptorWrite writes[10] = {
         { 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(gAlbedo),          mGbufferSampler, nullptr, 0, 0 },
@@ -626,12 +641,14 @@ void Renderer::renderFrame(const World& world, i32 debugViewMode) {
     }
   );
 
+  strategy.inject(strategy.afterLighting, rg, world, frame, images);
+
   rg.addPass("BloomExtract", RG_PASS_RASTER,
     [&](RenderGraph::PassBuilder& b) {
       hdrColor    = b.read(hdrColor, RHI_USAGE_SAMPLED_TEXTURE);
       bloomBright = b.write(bloomBright, RHI_USAGE_COLOR_ATTACHMENT);
     },
-    [&](RGResources& res, void* cmd) {
+    [this, backend, hdrColor](RGResources& res, void* cmd) {
       void* set = mBloomExtractSets[backend->getCurrentFrameIndex()];
       RHIDescriptorWrite write{ 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(hdrColor), mHdrSampler, nullptr, 0, 0 };
       backend->updateDescriptorSet(set, &write, 1);
@@ -647,7 +664,7 @@ void Renderer::renderFrame(const World& world, i32 debugViewMode) {
       bloomBright = b.read(bloomBright, RHI_USAGE_SAMPLED_TEXTURE);
       bloomBlur   = b.write(bloomBlur, RHI_USAGE_COLOR_ATTACHMENT);
     },
-    [&](RGResources& res, void* cmd) {
+    [this, backend, bloomBright](RGResources& res, void* cmd) {
       void* set = mBloomBlurSets[backend->getCurrentFrameIndex()];
       RHIDescriptorWrite write{ 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(bloomBright), mHdrSampler, nullptr, 0, 0 };
       backend->updateDescriptorSet(set, &write, 1);
@@ -664,7 +681,7 @@ void Renderer::renderFrame(const World& world, i32 debugViewMode) {
       bloomBlur = b.read(bloomBlur, RHI_USAGE_SAMPLED_TEXTURE);
       hdrFinal  = b.write(hdrFinal, RHI_USAGE_COLOR_ATTACHMENT);
     },
-    [&](RGResources& res, void* cmd) {
+    [this, backend, hdrColor, bloomBlur](RGResources& res, void* cmd) {
       void* set = mCompositeSets[backend->getCurrentFrameIndex()];
       RHIDescriptorWrite writes[2] = {
         { 0, RHI_DESCRIPTOR_COMBINED_IMAGE_SAMPLER, res.get(hdrColor),  mHdrSampler, nullptr, 0, 0 },
@@ -677,6 +694,8 @@ void Renderer::renderFrame(const World& world, i32 debugViewMode) {
       backend->draw(cmd, 3, 1, 0, 0);
     }
   );
+
+  strategy.inject(strategy.beforePresent, rg, world, frame, images);
 
   rg.addPass("Present", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
     [&](RenderGraph::PassBuilder& b) {
@@ -692,7 +711,7 @@ void Renderer::renderFrame(const World& world, i32 debugViewMode) {
       }
       backbuffer = b.write(backbuffer, RHI_USAGE_COLOR_ATTACHMENT);
     },
-    [&](RGResources& res, void* cmd) {
+    [=, this](RGResources& res, void* cmd) {
       void* source  = nullptr;
       void* sampler = nullptr;
       switch (debugViewMode) {
@@ -718,7 +737,10 @@ void Renderer::renderFrame(const World& world, i32 debugViewMode) {
       backend->draw(cmd, 3, 1, 0, 0);
     }
   );
+}
 
+void Renderer::executeGraph(void* cmdBuf) {
+  RenderGraph& rg = mGraph;
   const auto recordStart = std::chrono::high_resolution_clock::now();
   rg.compile();
   rg.plan();
@@ -909,6 +931,7 @@ void Renderer::createResources() {
   compositePipelineDesc.cullMode             = RHI_CULL_NONE;
   mCompositePipeline = mBackend->createPipeline(compositePipelineDesc);
   mCompositeSets = allocatePerFrameSets(mBackend, mCompositeSetLayout, framesInFlight);
+  mStrategies.initialize(*this);
 }
 
 void Renderer::shutdown() {
@@ -919,6 +942,7 @@ void Renderer::shutdown() {
   }
 
   mBackend->waitIdle();
+  mStrategies.shutdown();
 
   freePerFrameSets(mBackend, mPresentSets);
   freePerFrameSets(mBackend, mCompositeSets);

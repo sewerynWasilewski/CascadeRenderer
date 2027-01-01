@@ -23,6 +23,21 @@
 
 namespace {
 
+class TestRenderGraphStrategy final : public IRenderGraphStrategy {
+public:
+  void build(RenderGraph& rg, const World& world,
+             RendererResources& res) override {
+
+    rg.addPass("TestClear", RG_PASS_RASTER | RG_PASS_NEVER_CULL,
+      [&](RenderGraph::PassBuilder& b) {
+        res.backbuffer = b.write(
+          res.backbuffer, RHI_USAGE_COLOR_ATTACHMENT);
+      },
+      [](RGResources&, void*) {}
+    );
+  }
+};
+
 void printSceneStats(const char* path, const Scene& scene) {
   printf("[model] %s\n", path);
   printf("  meshes:   %u\n", static_cast<unsigned>(scene.meshes.size()));
@@ -289,6 +304,67 @@ int main(int argc, char** argv) {
         instance.transform = glm::translate(glm::mat4(1.0f), glm::vec3(1.0f, 0.5f, 0.0f)) *
                               glm::rotate(glm::mat4(1.0f), rotationAngle, glm::vec3(0.3f, 1.0f, 0.0f));
       }
+
+      static int previousKey = 0;
+      int key = 0;
+
+      if (glfwGetKey(window, GLFW_KEY_F1) == GLFW_PRESS)
+        key = 1;
+
+      if (glfwGetKey(window, GLFW_KEY_F2) == GLFW_PRESS)
+        key = 2;
+
+      if (glfwGetKey(window, GLFW_KEY_F3) == GLFW_PRESS)
+        key = 3;
+
+      if (key != 0 && key != previousKey) {
+        switch (key) {
+          case 1: {
+            renderer.setRenderGraphStrategyByName("default_rg");
+
+            printf("[Strategy] Default\\n");
+            break;
+          }
+
+          case 2: {
+            auto strategy =
+              std::make_unique<DefaultRenderGraphStrategy>();
+
+            strategy->afterLighting = [](
+                RenderGraph& rg,
+                const World&,
+                RendererResources&,
+                DefaultRenderGraphStrategy::Images& images) {
+
+              rg.addPass("TestInjection",
+                RG_PASS_COMPUTE | RG_PASS_NEVER_CULL,
+                [&](RenderGraph::PassBuilder& b) {
+                  b.read(images.hdrColor, RHI_USAGE_SAMPLED_TEXTURE);
+                },
+                [](RGResources&, void*) {
+                }
+              );
+            };
+
+            renderer.setRenderGraphStrategy(std::move(strategy));
+
+            printf("[Strategy] Default + TestInjection\\n");
+            break;
+          }
+
+          case 3: {
+            renderer.setRenderGraphStrategy(
+              std::make_unique<TestRenderGraphStrategy>());
+
+            printf("[Strategy] Custom TestClear\\n");
+            break;
+          }
+        }
+
+        requestGraphDump = true;
+      }
+
+      previousKey = key;
 
       renderer.beginFrame();
       renderer.renderFrame(world, debugViewMode);
