@@ -270,24 +270,11 @@ VkRHIBackend::~VkRHIBackend() {
       }
     }
 
-    for (auto imageView : m_SwapchainImageViews) {
-      vkDestroyImageView(mDevice, imageView, nullptr);
-    }
-    m_SwapchainImageViews.clear();
-
-    for (VkSemaphore semaphore : m_RenderFinishedSemaphores) {
-      vkDestroySemaphore(mDevice, semaphore, nullptr);
-    }
-    m_RenderFinishedSemaphores.clear();
+    destroySwapchainResources();
 
     if (m_CommandPool != VK_NULL_HANDLE) {
       vkDestroyCommandPool(mDevice, m_CommandPool, nullptr);
       m_CommandPool = VK_NULL_HANDLE;
-    }
-
-    if (m_Swapchain != VK_NULL_HANDLE) {
-      vkDestroySwapchainKHR(mDevice, m_Swapchain, nullptr);
-      m_Swapchain = VK_NULL_HANDLE;
     }
 
     for (VkSampler sampler : m_Samplers) {
@@ -617,6 +604,26 @@ VkExtent2D chooseSwapExtent(const VkSurfaceCapabilitiesKHR& capabilities, u32 fr
   }
 }
 
+void VkRHIBackend::destroySwapchainResources() {
+  m_SwapchainRHIImages.clear();
+  m_SwapchainImages.clear();
+  m_CurrentImageIndex = 0;
+  for (auto imageView : m_SwapchainImageViews) {
+    vkDestroyImageView(mDevice, imageView, nullptr);
+  }
+  m_SwapchainImageViews.clear();
+
+  for (VkSemaphore semaphore : m_RenderFinishedSemaphores) {
+    vkDestroySemaphore(mDevice, semaphore, nullptr);
+  }
+  m_RenderFinishedSemaphores.clear();
+
+  if (m_Swapchain != VK_NULL_HANDLE) {
+    vkDestroySwapchainKHR(mDevice, m_Swapchain, nullptr);
+    m_Swapchain = VK_NULL_HANDLE;
+  }
+}
+
 void VkRHIBackend::createSwapChain(void* nativeSurface, u32 framebufferWidth, u32 framebufferHeight) {
   m_Surface = static_cast<VkSurfaceKHR>(nativeSurface);
 
@@ -636,6 +643,13 @@ void VkRHIBackend::createSwapChain(void* nativeSurface, u32 framebufferWidth, u3
   uint32_t imageCount = swapChainSupport.capabilities.minImageCount + 1;
   if (swapChainSupport.capabilities.maxImageCount > 0 && imageCount > swapChainSupport.capabilities.maxImageCount) {
     imageCount = swapChainSupport.capabilities.maxImageCount;
+  }
+
+  if (!extent.width || !extent.height) throw SwapchainOutOfDate{};
+  if (m_Swapchain != VK_NULL_HANDLE) {
+    if (vkDeviceWaitIdle(mDevice) != VK_SUCCESS)
+      throw std::runtime_error("Failed waiting for device before resize.");
+    destroySwapchainResources();
   }
 
   VkSwapchainCreateInfoKHR createInfo{};
@@ -658,10 +672,15 @@ void VkRHIBackend::createSwapChain(void* nativeSurface, u32 framebufferWidth, u3
   createInfo.clipped = VK_TRUE;
   createInfo.oldSwapchain = VK_NULL_HANDLE;
 
-  if (vkCreateSwapchainKHR(mDevice, &createInfo, nullptr, &m_Swapchain) != VK_SUCCESS) {
+  VkSwapchainKHR replacement = VK_NULL_HANDLE;
+  const VkResult created = vkCreateSwapchainKHR(mDevice, &createInfo, nullptr, &replacement);
+  if (created == VK_ERROR_OUT_OF_DATE_KHR) throw SwapchainOutOfDate{};
+  if (created != VK_SUCCESS) {
     throw std::runtime_error("Failed to create swap chain.");
   }
 
+  m_Swapchain = replacement;
+  m_RecreateSwapchain = false;
   vkGetSwapchainImagesKHR(mDevice, m_Swapchain, &imageCount, nullptr);
   m_SwapchainImages.resize(imageCount);
   vkGetSwapchainImagesKHR(mDevice, m_Swapchain, &imageCount, m_SwapchainImages.data());
@@ -712,6 +731,7 @@ void VkRHIBackend::createSwapChain(void* nativeSurface, u32 framebufferWidth, u3
 }
 
 void VkRHIBackend::beginFrame() {
+  if (m_RecreateSwapchain) throw SwapchainOutOfDate{};
   FrameData& frame = m_Frames[m_CurrentFrame];
   vkWaitForFences(mDevice, 1, &frame.inFlightFence, VK_TRUE, UINT64_MAX);
 
@@ -724,6 +744,8 @@ void VkRHIBackend::beginFrame() {
     &m_CurrentImageIndex
   );
 
+  if (result == VK_ERROR_OUT_OF_DATE_KHR) throw SwapchainOutOfDate{};
+  if (result == VK_SUBOPTIMAL_KHR) m_RecreateSwapchain = true;
   if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
     throw std::runtime_error("Failed to acquire swap chain image.");
   }
@@ -811,7 +833,9 @@ void VkRHIBackend::endFrame() {
   presentInfo.pImageIndices = &m_CurrentImageIndex;
 
   VkResult result = vkQueuePresentKHR(mGraphicsQueue, &presentInfo);
-  if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
+  if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) {
+    m_RecreateSwapchain = true;
+  } else if (result != VK_SUCCESS) {
     throw std::runtime_error("Failed to present swap chain image.");
   }
 

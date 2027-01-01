@@ -243,7 +243,27 @@ int main(int argc, char** argv) {
 
     int fbWidth, fbHeight;
     glfwGetFramebufferSize(window, &fbWidth, &fbHeight);
-    renderer.createSwapChain(static_cast<void*>(surface), fbWidth, fbHeight);
+    bool resizePending = true;
+    int swapWidth = 0, swapHeight = 0;
+    auto ensureSwapchain = [&]() {
+      if (fbWidth <= 0 || fbHeight <= 0) return false;
+      if (!resizePending && fbWidth == swapWidth && fbHeight == swapHeight) return true;
+      resizePending = true;
+      try {
+        renderer.createSwapChain(static_cast<void*>(surface), fbWidth, fbHeight);
+      } catch (const SwapchainOutOfDate&) {
+        return false;
+      }
+      swapWidth = fbWidth;
+      swapHeight = fbHeight;
+      resizePending = false;
+      return true;
+    };
+    while (!ensureSwapchain()) {
+      if (glfwWindowShouldClose(window)) return 0;
+      glfwWaitEventsTimeout(0.05);
+      glfwGetFramebufferSize(window, &fbWidth, &fbHeight);
+    }
 
     World world;
     world.camera.setPerspective(60.0f, 0.1f, 100.0f);
@@ -289,8 +309,11 @@ int main(int argc, char** argv) {
       glfwPollEvents();
 
       glfwGetFramebufferSize(window, &fbWidth, &fbHeight);
-      if (fbWidth > 0 && fbHeight > 0)
-        world.camera.setAspect(static_cast<float>(fbWidth) / static_cast<float>(fbHeight));
+      if (!ensureSwapchain()) {
+        glfwWaitEventsTimeout(0.05);
+        continue;
+      }
+      world.camera.setAspect(static_cast<float>(fbWidth) / static_cast<float>(fbHeight));
 
       // Clamp dt so a stall (window resize, a debugger break) advances the rotation by a
       // bounded step instead of snapping to wherever wall-clock time now is.
@@ -366,7 +389,12 @@ int main(int argc, char** argv) {
 
       previousKey = key;
 
-      renderer.beginFrame();
+      try {
+        renderer.beginFrame();
+      } catch (const SwapchainOutOfDate&) {
+        resizePending = true;
+        continue;
+      }
       renderer.renderFrame(world, debugViewMode);
 
       // Models queued from the UI are uploaded at the start of renderFrame(); frame the scene

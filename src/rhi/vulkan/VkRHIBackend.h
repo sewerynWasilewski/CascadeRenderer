@@ -5,6 +5,11 @@
 #include "../../rg/RGTypes.h"
 #include <vector>
 #include <algorithm>
+#include <stdexcept>
+
+struct SwapchainOutOfDate : std::runtime_error {
+  SwapchainOutOfDate() : std::runtime_error("Swapchain requires recreation") {}
+};
 
 struct VkRHINativeHandles {
   VkInstance       instance;
@@ -98,6 +103,8 @@ public:
 
   const void* getNativeHandles() const override { return &mNativeHandles; }
 private:
+  void destroySwapchainResources();
+  bool m_RecreateSwapchain = false;
   void createInstance();
   void setupDebugMessenger();
   void pickPhysicalDevice();
