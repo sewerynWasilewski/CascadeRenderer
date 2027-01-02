@@ -243,27 +243,23 @@ int main(int argc, char** argv) {
 
     int fbWidth, fbHeight;
     glfwGetFramebufferSize(window, &fbWidth, &fbHeight);
-    bool resizePending = true;
-    int swapWidth = 0, swapHeight = 0;
+    u32 swapWidth = 0, swapHeight = 0;
+
     auto ensureSwapchain = [&]() {
-      if (fbWidth <= 0 || fbHeight <= 0) return false;
-      if (!resizePending && fbWidth == swapWidth && fbHeight == swapHeight) return true;
-      resizePending = true;
-      try {
+      renderer.getSwapchainExtent(swapWidth, swapHeight);
+      if (fbWidth > 0 && fbHeight > 0 &&
+          (renderer.swapchainStale() || swapWidth != static_cast<u32>(fbWidth) || swapHeight != static_cast<u32>(fbHeight))) {
         renderer.createSwapChain(static_cast<void*>(surface), fbWidth, fbHeight);
-      } catch (const SwapchainOutOfDate&) {
-        return false;
       }
-      swapWidth = fbWidth;
-      swapHeight = fbHeight;
-      resizePending = false;
-      return true;
     };
-    while (!ensureSwapchain()) {
+
+    while (glfwGetWindowAttrib(window, GLFW_ICONIFIED)) {
       if (glfwWindowShouldClose(window)) return 0;
       glfwWaitEventsTimeout(0.05);
-      glfwGetFramebufferSize(window, &fbWidth, &fbHeight);
     }
+
+    glfwGetFramebufferSize(window, &fbWidth, &fbHeight);
+    ensureSwapchain();
 
     World world;
     world.camera.setPerspective(60.0f, 0.1f, 100.0f);
@@ -309,7 +305,8 @@ int main(int argc, char** argv) {
       glfwPollEvents();
 
       glfwGetFramebufferSize(window, &fbWidth, &fbHeight);
-      if (!ensureSwapchain()) {
+      ensureSwapchain();
+      if (glfwGetWindowAttrib(window, GLFW_ICONIFIED)) {
         glfwWaitEventsTimeout(0.05);
         continue;
       }
@@ -328,73 +325,7 @@ int main(int argc, char** argv) {
                               glm::rotate(glm::mat4(1.0f), rotationAngle, glm::vec3(0.3f, 1.0f, 0.0f));
       }
 
-      static int previousKey = 0;
-      int key = 0;
-
-      if (glfwGetKey(window, GLFW_KEY_F1) == GLFW_PRESS)
-        key = 1;
-
-      if (glfwGetKey(window, GLFW_KEY_F2) == GLFW_PRESS)
-        key = 2;
-
-      if (glfwGetKey(window, GLFW_KEY_F3) == GLFW_PRESS)
-        key = 3;
-
-      if (key != 0 && key != previousKey) {
-        switch (key) {
-          case 1: {
-            renderer.setRenderGraphStrategyByName("default_rg");
-
-            printf("[Strategy] Default\\n");
-            break;
-          }
-
-          case 2: {
-            auto strategy =
-              std::make_unique<DefaultRenderGraphStrategy>();
-
-            strategy->afterLighting = [](
-                RenderGraph& rg,
-                const World&,
-                RendererResources&,
-                DefaultRenderGraphStrategy::Images& images) {
-
-              rg.addPass("TestInjection",
-                RG_PASS_COMPUTE | RG_PASS_NEVER_CULL,
-                [&](RenderGraph::PassBuilder& b) {
-                  b.read(images.hdrColor, RHI_USAGE_SAMPLED_TEXTURE);
-                },
-                [](RGResources&, void*) {
-                }
-              );
-            };
-
-            renderer.setRenderGraphStrategy(std::move(strategy));
-
-            printf("[Strategy] Default + TestInjection\\n");
-            break;
-          }
-
-          case 3: {
-            renderer.setRenderGraphStrategy(
-              std::make_unique<TestRenderGraphStrategy>());
-
-            printf("[Strategy] Custom TestClear\\n");
-            break;
-          }
-        }
-
-        requestGraphDump = true;
-      }
-
-      previousKey = key;
-
-      try {
-        renderer.beginFrame();
-      } catch (const SwapchainOutOfDate&) {
-        resizePending = true;
-        continue;
-      }
+      renderer.beginFrame();
       renderer.renderFrame(world, debugViewMode);
 
       // Models queued from the UI are uploaded at the start of renderFrame(); frame the scene
@@ -498,6 +429,7 @@ int main(int argc, char** argv) {
       renderer.endFrame();
     }
 
+    renderer.backend()->waitIdle();
     shutdownDebugUI();
   }
 

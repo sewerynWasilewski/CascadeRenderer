@@ -645,7 +645,7 @@ void VkRHIBackend::createSwapChain(void* nativeSurface, u32 framebufferWidth, u3
     imageCount = swapChainSupport.capabilities.maxImageCount;
   }
 
-  if (!extent.width || !extent.height) throw SwapchainOutOfDate{};
+  if (!extent.width || !extent.height) return;
   if (m_Swapchain != VK_NULL_HANDLE) {
     if (vkDeviceWaitIdle(mDevice) != VK_SUCCESS)
       throw std::runtime_error("Failed waiting for device before resize.");
@@ -674,7 +674,7 @@ void VkRHIBackend::createSwapChain(void* nativeSurface, u32 framebufferWidth, u3
 
   VkSwapchainKHR replacement = VK_NULL_HANDLE;
   const VkResult created = vkCreateSwapchainKHR(mDevice, &createInfo, nullptr, &replacement);
-  if (created == VK_ERROR_OUT_OF_DATE_KHR) throw SwapchainOutOfDate{};
+  if (created == VK_ERROR_OUT_OF_DATE_KHR) return;
   if (created != VK_SUCCESS) {
     throw std::runtime_error("Failed to create swap chain.");
   }
@@ -731,7 +731,8 @@ void VkRHIBackend::createSwapChain(void* nativeSurface, u32 framebufferWidth, u3
 }
 
 void VkRHIBackend::beginFrame() {
-  if (m_RecreateSwapchain) throw SwapchainOutOfDate{};
+  m_FrameValid = false;
+  if (m_RecreateSwapchain || m_Swapchain == VK_NULL_HANDLE) return;
   FrameData& frame = m_Frames[m_CurrentFrame];
   vkWaitForFences(mDevice, 1, &frame.inFlightFence, VK_TRUE, UINT64_MAX);
 
@@ -744,11 +745,12 @@ void VkRHIBackend::beginFrame() {
     &m_CurrentImageIndex
   );
 
-  if (result == VK_ERROR_OUT_OF_DATE_KHR) throw SwapchainOutOfDate{};
-  if (result == VK_SUBOPTIMAL_KHR) m_RecreateSwapchain = true;
+  if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) m_RecreateSwapchain = true;
+  if (result == VK_ERROR_OUT_OF_DATE_KHR) return;
   if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
     throw std::runtime_error("Failed to acquire swap chain image.");
   }
+  m_FrameValid = true;
 
   // Reset only after acquire succeeds, so a thrown exception above leaves the fence signaled.
   vkResetFences(mDevice, 1, &frame.inFlightFence);

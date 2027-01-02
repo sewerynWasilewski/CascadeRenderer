@@ -44,6 +44,8 @@ struct MockBackend : IRHIBackend {
   void*          getCurrentSwapchainTarget()                  const override { return nullptr; }
   void*          getCurrentSwapchainImage()                   const override { return nullptr; }
   void           getSwapchainExtent(u32& w, u32& h)           const override { w = 0; h = 0; }
+  bool           swapchainStale()                             const override { return false; }
+  bool           frameValid()                                 const override { return true; }
   const void*    getNativeHandles()                           const override { return nullptr; }
   void*          createDescriptorSetLayout(const RHIDescriptorBinding*, u32) override { return reinterpret_cast<void*>(0xDEAD); }
   void           destroyDescriptorSetLayout(void*)                             override {}

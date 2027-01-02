@@ -162,7 +162,11 @@ void Renderer::setCascadeAtlasTileSize(u32 tileSize) {
 }
 
 void Renderer::beginFrame() { mBackend->beginFrame(); }
-void Renderer::endFrame()   { mGraph.reset(); mBackend->endFrame(); }
+void Renderer::endFrame()   {
+  if (!mBackend->frameValid()) return;
+  mGraph.reset();
+  mBackend->endFrame();
+}
 
 ModelHandle Renderer::loadModel(const std::string& path, std::string* error) {
   Scene scene;
@@ -296,6 +300,7 @@ void Renderer::destroyGrowable(GrowableBuffer& buf) {
 
 void Renderer::renderFrame(const World& world, i32 debugViewMode) {
   assert(mBackend);
+  if (!mBackend->frameValid()) return;
   RenderGraph& rg = mGraph;
   IRHIBackend* backend = mBackend;
 

@@ -47,6 +47,7 @@ public:
 
   void beginFrame();
   void endFrame();
+  bool swapchainStale() const { return mBackend->swapchainStale(); }
 
   RenderGraph& graph() { return mGraph; }
   const RenderGraph& graph() const { return mGraph; }
