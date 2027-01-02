@@ -104,6 +104,7 @@ public:
   void allocate(); 
   void execute(void* cmdBuf);
   void dumpJSON(const char* path) const;
+  bool empty() const { return mResources.empty() && mPasses.empty(); }
   void reset();
   void destroy();
 

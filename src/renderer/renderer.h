@@ -4,8 +4,8 @@
 #include <vector>
 
 #include "rg/RenderGraph.h"
+#include "render_graph_strategy.h"
 #include "scene.h"
-#include "texture_atlas.h"
 #include "texture_registry.h"
 #include "model_registry.h"
 #include "light_registry.h"
@@ -46,6 +46,7 @@ public:
 
   void beginFrame();
   void endFrame();
+  bool swapchainStale() const { return mBackend->swapchainStale(); }
 
   RenderGraph& graph() { return mGraph; }
   const RenderGraph& graph() const { return mGraph; }
@@ -55,11 +56,13 @@ public:
 
   IRHIBackend* backend() const { return mBackend; }
 
+  // Switch before rendering or after endFrame(), while the graph is empty.
+  void setRenderGraphStrategy(std::unique_ptr<IRenderGraphStrategy> strategy);
+  void setRenderGraphStrategyByName(std::string_view name);
+
   // Builds and executes one frame's render graph for the application-owned world.
   // debugViewMode picks the Present pass's output (0 = lit, see kDebugViewModes in sandbox) -
   // a per-frame render parameter, not renderer state, so it's an argument rather than a setter.
-  // TODO: temporary home - once render-graph strategies land, debugViewMode is specific to
-  // the default deferred strategy's Present pass and should move there, off Renderer entirely.
   void renderFrame(const World& world, i32 debugViewMode = 0);
   float exposure() const { return mDesc.exposure; }
   void  setExposure(float exposure) { mDesc.exposure = exposure; }
@@ -102,22 +105,11 @@ public:
   void        getSwapchainExtent(u32& width, u32& height) const { mBackend->getSwapchainExtent(width, height); }
 
 private:
-  void createResources();
+  friend class RenderGraphStrategyManager;
+  void executeGraph(void* cmdBuf);
+  u64 mMaterialRevision = 0;
   void shutdown();
   void processPendingModelChanges();
-
-  struct GrowableBuffer {
-    struct Slot {
-      void*          handle   = nullptr;
-      u32            capacity = 0;
-      RHIMemoryBlock block{};
-    };
-    std::vector<Slot> slots;
-    void* handle   = nullptr;
-    u32   capacity = 0;
-  };
-  void uploadGrowable(GrowableBuffer& buf, const void* data, u32 size);
-  void destroyGrowable(GrowableBuffer& buf);
 
   struct PendingModelAdd {
     ModelHandle handle;
@@ -130,52 +122,13 @@ private:
   RendererDesc  mDesc{};
   RenderGraph   mGraph;
 
-  // Owned once at init and released in shutdown.
-  // TODO: this pipeline/layout/sampler/set block, mShadowAtlas/mCascadeAtlas below, and
-  // mShadowInfoBuffer/mCascadeDataBuffer/mObjectDataBuffer further down are all specific to
-  // this one deferred pass graph - once render-graph strategies exist, they belong to
-  // DefaultRenderGraphStrategy, not Renderer. mModels/mLights/mTextures do NOT move - they're
-  // the scene-data substrate any strategy would need.
-  void* mGbufferPipeline       = nullptr;
-  void* mShadowPipeline        = nullptr;
-  void* mCullPipeline          = nullptr;
-  void* mLightingPipeline      = nullptr;
-  void* mPresentPipeline       = nullptr;
-  void* mBloomExtractPipeline  = nullptr;
-  void* mBloomBlurPipeline     = nullptr;
-  void* mCompositePipeline     = nullptr;
-
-  void* mCullSetLayout         = nullptr;
-  void* mGbufferSetLayout      = nullptr;
-  void* mLightingSetLayout     = nullptr;
-  void* mPresentSetLayout      = nullptr;
-  void* mBloomExtractSetLayout = nullptr;
-  void* mBloomBlurSetLayout    = nullptr;
-  void* mCompositeSetLayout    = nullptr;
-
-  void* mGbufferSampler = nullptr;
-  void* mShadowSampler  = nullptr;
-  void* mHdrSampler     = nullptr;
-
-  std::vector<void*> mCullSets;
-  std::vector<void*> mGbufferSets;
-  std::vector<void*> mLightingSets;
-  std::vector<void*> mPresentSets;
-  std::vector<void*> mBloomExtractSets;
-  std::vector<void*> mBloomBlurSets;
-  std::vector<void*> mCompositeSets;
-
-  TextureAtlas mShadowAtlas;
-  TextureAtlas mCascadeAtlas;
+  RenderGraphStrategyManager mStrategies;
 
   ModelRegistry mModels;
   LightRegistry mLights;
   TextureRegistry mTextures;
   std::vector<PendingModelAdd> mPendingModelAdds;
   std::vector<ModelHandle>     mPendingModelRemovals;
-  GrowableBuffer mShadowInfoBuffer;
-  GrowableBuffer mCascadeDataBuffer;
-  GrowableBuffer mObjectDataBuffer;
   float          mLastCpuRecordMs = 0.0f;
 
   u32   mWidth            = 1280;

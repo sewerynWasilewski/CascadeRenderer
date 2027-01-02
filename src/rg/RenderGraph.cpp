@@ -977,6 +977,9 @@ void RenderGraph::destroy() {
 
   for(auto& [key, persistentEntry] : mPersistentResources)
     destroyRHIHandle(persistentEntry.kind, persistentEntry.handle);
+  mPersistentResources.clear();
+  mPassTimings.clear();
+  mLastQueryPassNamesPerSlot.clear();
 
   mMemoryPools      = {};
   mPlannedPoolSizes = {};

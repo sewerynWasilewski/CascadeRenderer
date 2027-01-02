@@ -78,6 +78,8 @@ struct IRHIBackend {
   virtual void* getCurrentSwapchainTarget() const = 0;
   virtual void* getCurrentSwapchainImage() const = 0;
   virtual void  getSwapchainExtent(u32& width, u32& height) const = 0;
+  virtual bool  swapchainStale() const = 0;
+  virtual bool  frameValid() const = 0;
 
   // Which frame-in-flight slot is currently being recorded (see beginFrame()). Any resource
   // a caller updates every frame and binds into a command buffer (e.g. a descriptor set)
