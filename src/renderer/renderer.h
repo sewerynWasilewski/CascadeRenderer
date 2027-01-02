@@ -6,7 +6,6 @@
 #include "rg/RenderGraph.h"
 #include "render_graph_strategy.h"
 #include "scene.h"
-#include "texture_atlas.h"
 #include "texture_registry.h"
 #include "model_registry.h"
 #include "light_registry.h"
@@ -107,26 +106,10 @@ public:
 
 private:
   friend class RenderGraphStrategyManager;
-  friend class DefaultRenderGraphStrategy;
-  void buildDefaultGraph(RenderGraph&, const World&, RendererResources&,
-                         const DefaultRenderGraphStrategy&);
   void executeGraph(void* cmdBuf);
-  void createResources();
+  u64 mMaterialRevision = 0;
   void shutdown();
   void processPendingModelChanges();
-
-  struct GrowableBuffer {
-    struct Slot {
-      void*          handle   = nullptr;
-      u32            capacity = 0;
-      RHIMemoryBlock block{};
-    };
-    std::vector<Slot> slots;
-    void* handle   = nullptr;
-    u32   capacity = 0;
-  };
-  void uploadGrowable(GrowableBuffer& buf, const void* data, u32 size);
-  void destroyGrowable(GrowableBuffer& buf);
 
   struct PendingModelAdd {
     ModelHandle handle;
@@ -141,46 +124,11 @@ private:
 
   RenderGraphStrategyManager mStrategies;
 
-  void* mGbufferPipeline       = nullptr;
-  void* mShadowPipeline        = nullptr;
-  void* mCullPipeline          = nullptr;
-  void* mLightingPipeline      = nullptr;
-  void* mPresentPipeline       = nullptr;
-  void* mBloomExtractPipeline  = nullptr;
-  void* mBloomBlurPipeline     = nullptr;
-  void* mCompositePipeline     = nullptr;
-
-  void* mCullSetLayout         = nullptr;
-  void* mGbufferSetLayout      = nullptr;
-  void* mLightingSetLayout     = nullptr;
-  void* mPresentSetLayout      = nullptr;
-  void* mBloomExtractSetLayout = nullptr;
-  void* mBloomBlurSetLayout    = nullptr;
-  void* mCompositeSetLayout    = nullptr;
-
-  void* mGbufferSampler = nullptr;
-  void* mShadowSampler  = nullptr;
-  void* mHdrSampler     = nullptr;
-
-  std::vector<void*> mCullSets;
-  std::vector<void*> mGbufferSets;
-  std::vector<void*> mLightingSets;
-  std::vector<void*> mPresentSets;
-  std::vector<void*> mBloomExtractSets;
-  std::vector<void*> mBloomBlurSets;
-  std::vector<void*> mCompositeSets;
-
-  TextureAtlas mShadowAtlas;
-  TextureAtlas mCascadeAtlas;
-
   ModelRegistry mModels;
   LightRegistry mLights;
   TextureRegistry mTextures;
   std::vector<PendingModelAdd> mPendingModelAdds;
   std::vector<ModelHandle>     mPendingModelRemovals;
-  GrowableBuffer mShadowInfoBuffer;
-  GrowableBuffer mCascadeDataBuffer;
-  GrowableBuffer mObjectDataBuffer;
   float          mLastCpuRecordMs = 0.0f;
 
   u32   mWidth            = 1280;

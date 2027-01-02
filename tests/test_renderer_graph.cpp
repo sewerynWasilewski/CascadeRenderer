@@ -34,7 +34,7 @@ TEST_CASE("PassBuilder::setRenderArea records the render area on the pass") {
   CHECK(pass.render_area.height == 32);
 }
 
-TEST_CASE("Renderer::init owns and releases its pipeline/sampler/layout resources") {
+TEST_CASE("Default strategy releases its GPU resources on replacement and shutdown") {
   struct CountingBackend final : MockBackend {
     int pipelinesCreated = 0, pipelinesDestroyed = 0;
     int samplersCreated = 0, samplersDestroyed = 0;
@@ -75,19 +75,26 @@ TEST_CASE("Renderer::init owns and releases its pipeline/sampler/layout resource
     Renderer renderer;
     renderer.init(&backend, RendererDesc{});
     CHECK(renderer.backend() == &backend);
-    renderer.setRenderGraphStrategyByName("default_rg");
+    struct Empty final : IRenderGraphStrategy {
+      void build(RenderGraph&, const World&, RendererResources&) override {}
+    };
+    renderer.setRenderGraphStrategy(std::make_unique<Empty>());
     CHECK(backend.pipelinesCreated == 8);
-    CHECK(backend.pipelinesDestroyed == 0);
+    CHECK(backend.pipelinesDestroyed == 8);
+    CHECK(backend.layoutsDestroyed == 7);
+    CHECK(backend.setsDestroyed == 7);
+    CHECK(backend.samplersDestroyed == 3); // Registry dummy survives the switch.
+    renderer.setRenderGraphStrategyByName("default_rg");
   }
 
-  CHECK(backend.pipelinesCreated == 8); // 7 raster + 1 compute
-  CHECK(backend.pipelinesDestroyed == 8);
-  CHECK(backend.samplersCreated == 4); // 3 direct + 1 dummy sampler from TextureRegistry
-  CHECK(backend.samplersDestroyed == 4);
-  CHECK(backend.layoutsCreated == 7);
-  CHECK(backend.layoutsDestroyed == 7);
-  CHECK(backend.setsCreated == 7); // 7 per-frame-set pools, 1 frame in flight in MockBackend
-  CHECK(backend.setsDestroyed == 7);
+  CHECK(backend.pipelinesCreated == 16); // two default strategies
+  CHECK(backend.pipelinesDestroyed == 16);
+  CHECK(backend.samplersCreated == 7); // 6 direct + 1 dummy sampler from TextureRegistry
+  CHECK(backend.samplersDestroyed == 7);
+  CHECK(backend.layoutsCreated == 14);
+  CHECK(backend.layoutsDestroyed == 14);
+  CHECK(backend.setsCreated == 14); // 14 per-frame-set pools, 1 frame in flight in MockBackend
+  CHECK(backend.setsDestroyed == 14);
 }
 
 TEST_CASE("Renderer owns lights through its public API") {
@@ -302,7 +309,7 @@ TEST_CASE("A custom strategy replaces the deferred graph and can switch back bet
   auto* observed = custom.get();
   renderer.setRenderGraphStrategy(std::move(custom));
   renderer.init(&backend);
-  CHECK(backend.pipelines == 7);
+  CHECK(backend.pipelines == 0);
   renderer.createSwapChain(nullptr, 80, 48);
   World world;
   world.instances.push_back({renderer.addDefaultCube(), glm::mat4(1.0f), false});
@@ -333,7 +340,7 @@ TEST_CASE("A custom strategy replaces the deferred graph and can switch back bet
   CHECK(renderer.graph().sortedPasses().size() == 1);
   renderer.endFrame();
   renderer.setRenderGraphStrategy(nullptr);
-  CHECK(backend.pipelines == 7);
+  CHECK(backend.pipelines == 14);
   renderer.beginFrame();
   renderer.renderFrame(world);
   CHECK(renderer.graph().sortedPasses().size() == 9);
@@ -428,4 +435,20 @@ TEST_CASE("Default injection points see the original pass sequence for every deb
     CHECK(std::string(renderer.graph().passes().back().name) == "Present");
     renderer.endFrame();
   }
+}
+
+TEST_CASE("Default strategy cleans up a partially allocated descriptor set array") {
+  struct FailingBackend final : MockBackend {
+    int attempts = 0, freed = 0;
+    u32 getMaxFramesInFlight() const override { return 2; }
+    void* allocateDescriptorSet(void* layout) override {
+      if (++attempts == 2) throw std::runtime_error("Descriptor pool exhausted");
+      return MockBackend::allocateDescriptorSet(layout);
+    }
+    void freeDescriptorSet(void*) override { ++freed; }
+  } backend;
+  Renderer renderer;
+  CHECK_THROWS_AS(renderer.init(&backend), std::runtime_error);
+  CHECK(backend.attempts == 2);
+  CHECK(backend.freed == 1);
 }

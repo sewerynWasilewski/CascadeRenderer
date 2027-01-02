@@ -17,17 +17,16 @@ struct RendererContext {
   const RendererDesc& desc;
   const ModelRegistry& models;
   const LightRegistry& lights;
+  u64 materialRevision;
 
   void writeMaterialTextures(void* set) const { mTextures.writeDescriptors(&backend, set); }
 
 private:
   friend class RenderGraphStrategyManager;
-  friend class DefaultRenderGraphStrategy;
-  RendererContext(Renderer& owner, IRHIBackend& device, const RendererDesc& settings,
+  RendererContext(u64 revision, IRHIBackend& device, const RendererDesc& settings,
                   const ModelRegistry& assets, const LightRegistry& lighting, TextureRegistry& textures)
-    : backend(device), desc(settings), models(assets), lights(lighting), mRenderer(owner), mTextures(textures) {}
+    : backend(device), desc(settings), models(assets), lights(lighting), materialRevision(revision), mTextures(textures) {}
 
-  Renderer& mRenderer;
   TextureRegistry& mTextures;
 };
 
@@ -59,10 +58,65 @@ public:
   Hook afterLighting;
   Hook beforePresent;
 
+  DefaultRenderGraphStrategy() = default;
+  DefaultRenderGraphStrategy(const DefaultRenderGraphStrategy&) = delete;
+  DefaultRenderGraphStrategy& operator=(const DefaultRenderGraphStrategy&) = delete;
+
+  void initialize(const RendererContext& context) override;
+  void shutdown() noexcept override;
+
   void build(RenderGraph& rg, const World& world, RendererResources& res) override;
 
 private:
-  friend class Renderer;
+  IRHIBackend* mBackend = nullptr;
+  u64 mMaterialRevision = 0;
+
+  struct GrowableBuffer {
+    struct Slot {
+      void*          handle   = nullptr;
+      u32            capacity = 0;
+      RHIMemoryBlock block{};
+    };
+    std::vector<Slot> slots;
+    void* handle   = nullptr;
+    u32   capacity = 0;
+  };
+  void uploadGrowable(GrowableBuffer& buf, const void* data, u32 size);
+  void destroyGrowable(GrowableBuffer& buf);
+
+  void* mGbufferPipeline       = nullptr;
+  void* mShadowPipeline        = nullptr;
+  void* mCullPipeline          = nullptr;
+  void* mLightingPipeline      = nullptr;
+  void* mPresentPipeline       = nullptr;
+  void* mBloomExtractPipeline  = nullptr;
+  void* mBloomBlurPipeline     = nullptr;
+  void* mCompositePipeline     = nullptr;
+
+  void* mCullSetLayout         = nullptr;
+  void* mGbufferSetLayout      = nullptr;
+  void* mLightingSetLayout     = nullptr;
+  void* mPresentSetLayout      = nullptr;
+  void* mBloomExtractSetLayout = nullptr;
+  void* mBloomBlurSetLayout    = nullptr;
+  void* mCompositeSetLayout    = nullptr;
+
+  void* mGbufferSampler = nullptr;
+  void* mShadowSampler  = nullptr;
+  void* mHdrSampler     = nullptr;
+
+  std::vector<void*> mCullSets;
+  std::vector<void*> mGbufferSets;
+  std::vector<void*> mLightingSets;
+  std::vector<void*> mPresentSets;
+  std::vector<void*> mBloomExtractSets;
+  std::vector<void*> mBloomBlurSets;
+  std::vector<void*> mCompositeSets;
+
+  GrowableBuffer mShadowInfoBuffer;
+  GrowableBuffer mCascadeDataBuffer;
+  GrowableBuffer mObjectDataBuffer;
+
   void inject(const Hook&, RenderGraph&, const World&, RendererResources&, Images&) const;
 };
 
